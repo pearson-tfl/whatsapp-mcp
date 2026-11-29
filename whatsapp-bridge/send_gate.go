@@ -74,7 +74,7 @@ func gateDigest(kind string, req any, mediaPath string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("cannot read the attachment: %w", err)
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		if _, err := io.Copy(h, f); err != nil {
 			return "", fmt.Errorf("cannot read the attachment: %w", err)
 		}

@@ -156,7 +156,7 @@ func TestSendGate_RefusesUnapprovedAndUnknownCodes(t *testing.T) {
 			f := filepath.Join(dir, "check-"+tc.code)
 			if tc.check != "" {
 				_ = os.WriteFile(f, []byte(tc.check), 0o600)
-				defer os.Remove(f)
+				defer func() { _ = os.Remove(f) }()
 			}
 			status, body := gatePost(t, h, "/api/send", withCode(draft, tc.code))
 			if status != http.StatusForbidden || !strings.Contains(body, tc.want) {
@@ -251,7 +251,7 @@ func TestSendGate_RealDecisionCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if _, err := db.Exec(`CREATE TABLE messages (chat_jid TEXT, sender TEXT, content TEXT,
 		timestamp TEXT, is_from_me BOOLEAN, quoted_message_id TEXT)`); err != nil {
 		t.Fatal(err)
