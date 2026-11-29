@@ -96,8 +96,9 @@ func TestSendGate_OffWhenUnconfigured(t *testing.T) {
 	}
 }
 
-// sendNow runs the gate on a connected bridge (the test client never is) and
-// returns whether the send would go ahead, the reply, and the path it sends.
+// sendNow runs the gate for an /api/send body on a connected bridge (the
+// test client never is), burning last as the handler does, and returns
+// whether the send would go ahead, the refusal, and the path it sends.
 func sendNow(t *testing.T, body string) (bool, string, string) {
 	t.Helper()
 	var req SendMessageRequest
@@ -106,14 +107,35 @@ func sendNow(t *testing.T, body string) (bool, string, string) {
 	}
 	code := req.DecisionCode
 	req.DecisionCode = ""
-	r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/send", nil)
-	var said string
-	path, cleanup, ok := loadSendGate().pass(r, "send", code, req, req.MediaPath,
-		func() string { return "" }, true, func(_ int, _, message string) { said = message })
-	if ok {
-		t.Cleanup(cleanup)
+	return passNow(t, "/api/send", "send", code, req, req.MediaPath)
+}
+
+func reactNow(t *testing.T, body string) (bool, string) {
+	t.Helper()
+	var req ReactRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
 	}
-	return ok, said, path
+	code := req.DecisionCode
+	req.DecisionCode = ""
+	ok, said, _ := passNow(t, "/api/react", "react", code, req, "")
+	return ok, said
+}
+
+func passNow(t *testing.T, path, kind, code string, req any, media string) (bool, string, string) {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+path, nil)
+	var said string
+	sendPath, burn, cleanup, ok := loadSendGate().pass(r, kind, code, req, media,
+		func() string { return "" }, true, func(_ int, _, message string) { said = message })
+	if !ok {
+		return false, said, ""
+	}
+	t.Cleanup(cleanup)
+	if err := burn(); err != nil {
+		return false, err.Error(), ""
+	}
+	return true, "", sendPath
 }
 
 func TestSendGate_ApprovedCodeSends(t *testing.T) {
@@ -262,6 +284,12 @@ func TestSendGate_ReactionNeedsACode(t *testing.T) {
 	if status, body := gatePost(t, h, "/api/react", withCode(react, "RVAW")); status != http.StatusForbidden || !strings.Contains(body, "not used") {
 		t.Fatalf("approved reaction on a disconnected bridge: status %d body %s", status, body)
 	}
+	if ok, said := reactNow(t, withCode(react, "RVAW")); !ok {
+		t.Fatalf("approved reaction refused: %s", said)
+	}
+	if calls, _ := os.ReadFile(filepath.Join(dir, "calls.txt")); string(calls) != "check RVAW\n" {
+		t.Fatalf("decision_code calls = %q, want one check", calls)
+	}
 }
 
 // TestSendGate_RealDecisionCode runs the gate against a real
@@ -359,5 +387,17 @@ func TestSendGate_RealDecisionCode(t *testing.T) {
 	reply("yes " + asked.Code)
 	if ok, said, _ := sendNow(t, withCode(draft, asked.Code)); ok || !strings.Contains(said, "older than") {
 		t.Fatalf("expired code: ok %v said %q", ok, said)
+	}
+}
+
+// A send that fails while it is prepared never reaches the burn, so John's
+// code stays usable for a retry.
+func TestSendGate_FailedPreparationDoesNotBurn(t *testing.T) {
+	burned := false
+	ok, _ := sendWhatsAppMessage(newTestClient(&mockLIDStore{}), newTestMessageStore(t),
+		"15551234567@s.whatsapp.net", "See you at 3", "", "", "", "", nil,
+		func() error { burned = true; return nil })
+	if ok || burned {
+		t.Fatalf("ok %v burned %v, want a failed send that did not burn", ok, burned)
 	}
 }

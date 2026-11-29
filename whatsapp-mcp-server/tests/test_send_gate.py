@@ -63,14 +63,25 @@ def test_send_reaction_request_approval_returns_the_code(monkeypatch):
     assert calls[1]["json"]["decision_code"] == "RVAW"
 
 
-def test_audio_needs_an_ogg_on_a_gated_bridge(monkeypatch, tmp_path):
+def test_gated_audio_converts_once_so_the_coded_send_matches_the_ask(monkeypatch, tmp_path):
     media = tmp_path / "note.mp3"
-    media.write_bytes(b"ID3")
+    media.write_bytes(b"ID3 %s" % str(tmp_path).encode())
+    conversions = []
+
+    def fake_convert(src, dst):
+        conversions.append(dst)
+        with open(dst, "wb") as f:
+            f.write(b"OggS")
+
+    monkeypatch.setattr(whatsapp.audio, "convert_to_opus_ogg", fake_convert)
     calls = _capture(monkeypatch, {"success": True, "message": "ok"})
-    success, message = whatsapp.send_audio_message("15551234567@s.whatsapp.net", str(media), request_approval=True)
-    assert success is False
-    assert ".ogg" in message
-    assert calls == []
+    whatsapp.send_audio_message("15551234567@s.whatsapp.net", str(media), request_approval=True)
+    whatsapp.send_audio_message("15551234567@s.whatsapp.net", str(media), decision_code="RVAW")
+    assert len(conversions) == 1
+    assert calls[0]["url"].endswith("/send/ask")
+    assert calls[1]["url"].endswith("/send")
+    assert calls[0]["json"]["media_path"] == calls[1]["json"]["media_path"]
+    assert calls[0]["json"]["media_path"].endswith(".ogg")
 
 
 def test_tools_forward_the_gate_arguments(monkeypatch):

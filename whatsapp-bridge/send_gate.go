@@ -128,10 +128,12 @@ func (g *sendGate) ask(kind, digest, preview string) (string, error) {
 type gateReply func(status int, code, message string)
 
 // pass runs the gate for one /api/send, /api/react or /ask request. It
-// returns ok when the caller should send now, with the attachment path to
-// send (a snapshot of the bytes that were hashed) and a cleanup to run after
-// the send; otherwise it has already answered through reply.
-func (g *sendGate) pass(r *http.Request, kind, code string, req any, mediaPath string, preview func() string, connected bool, reply gateReply) (string, func(), bool) {
+// returns ok when the caller may prepare the send, with the attachment path
+// to send (a snapshot of the bytes that were hashed), a cleanup to run after
+// the send, and burn, which the caller must call last, right before the
+// WhatsApp send, and send only when it returns nil. Otherwise pass has
+// already answered through reply.
+func (g *sendGate) pass(r *http.Request, kind, code string, req any, mediaPath string, preview func() string, connected bool, reply gateReply) (sendPath string, burn func() error, cleanup func(), ok bool) {
 	endpoint := strings.TrimSuffix(r.URL.Path, "/ask")
 	if endpoint != r.URL.Path {
 		digest, err := gateDigest(kind, req, mediaPath)
@@ -140,10 +142,10 @@ func (g *sendGate) pass(r *http.Request, kind, code string, req any, mediaPath s
 		}
 		if err != nil {
 			reply(http.StatusForbidden, "", err.Error())
-			return "", nil, false
+			return "", nil, nil, false
 		}
 		reply(http.StatusOK, code, fmt.Sprintf("Sent John this exact request with code %s. Once decision_code.py peek %s exits 0, resend the same body to %s with \"decision_code\":\"%s\".", code, code, endpoint, code))
-		return "", nil, false
+		return "", nil, nil, false
 	}
 	code = strings.ToUpper(strings.TrimSpace(code))
 	sendPath, cleanup, err := g.prepare(endpoint, kind, code, req, mediaPath)
@@ -151,16 +153,11 @@ func (g *sendGate) pass(r *http.Request, kind, code string, req any, mediaPath s
 		cleanup()
 		err = fmt.Errorf("not connected to WhatsApp; code %s is not used, resend once the bridge is connected", code)
 	}
-	if err == nil {
-		if err = g.burn(endpoint, code); err != nil {
-			cleanup()
-		}
-	}
 	if err != nil {
 		reply(http.StatusForbidden, "", err.Error())
-		return "", nil, false
+		return "", nil, nil, false
 	}
-	return sendPath, cleanup, true
+	return sendPath, func() error { return g.burn(endpoint, code) }, cleanup, true
 }
 
 // prepare checks, without burning anything, that code was asked on this

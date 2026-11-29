@@ -1340,7 +1340,9 @@ func resolveMentionJIDs(client *whatsmeow.Client, mentions []string) []string {
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, quotedMsgID string, quotedSenderJID string, quotedContent string, mentions []string) (bool, string) {
+// beforeSend, when not nil, runs last before the WhatsApp send (the send
+// gate's burn); an error stops the send and is returned as its status.
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, quotedMsgID string, quotedSenderJID string, quotedContent string, mentions []string, beforeSend func() error) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -1504,6 +1506,12 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	}
 	if err == nil {
 		applyChatEphemeralSettings(msg, settings)
+	}
+
+	if beforeSend != nil {
+		if err := beforeSend(); err != nil {
+			return false, err.Error()
+		}
 	}
 
 	// Send message
@@ -2347,10 +2355,12 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			resolvedMediaPath = canonical
 		}
 
+		var beforeSend func() error
+		gateRefused := false
 		if gate != nil {
 			code := req.DecisionCode
 			req.DecisionCode = ""
-			sendPath, cleanup, ok := gate.pass(r, "send", code, req, resolvedMediaPath,
+			sendPath, burn, cleanup, ok := gate.pass(r, "send", code, req, resolvedMediaPath,
 				func() string { return sendPreview(port, chatName(req.Recipient), req, resolvedMediaPath) },
 				client.IsConnected(), func(status int, code, message string) {
 					if status != http.StatusOK {
@@ -2365,6 +2375,13 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			}
 			defer cleanup()
 			resolvedMediaPath = sendPath
+			beforeSend = func() error {
+				if err := burn(); err != nil {
+					gateRefused = true
+					return err
+				}
+				return nil
+			}
 		}
 
 		// Avoid logging req.Message verbatim — it's user content and may
@@ -2373,13 +2390,15 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			req.Recipient, len(req.Message), resolvedMediaPath != "")
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, resolvedMediaPath, req.QuotedMessageID, req.QuotedSenderJID, req.QuotedContent, req.Mentions)
+		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, resolvedMediaPath, req.QuotedMessageID, req.QuotedSenderJID, req.QuotedContent, req.Mentions, beforeSend)
 		fmt.Printf("← /api/send success=%v status=%q\n", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
 		// Set appropriate status code
-		if !success {
+		if gateRefused {
+			w.WriteHeader(http.StatusForbidden)
+		} else if !success {
 			w.WriteHeader(http.StatusInternalServerError)
 		}
 
@@ -2549,7 +2568,7 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 		if gate != nil {
 			code := req.DecisionCode
 			req.DecisionCode = ""
-			if _, _, ok := gate.pass(r, "react", code, req, "",
+			_, burn, _, ok := gate.pass(r, "react", code, req, "",
 				func() string { return reactPreview(port, chatName(req.Recipient), req) },
 				client.IsConnected(), func(status int, code, message string) {
 					if status != http.StatusOK {
@@ -2559,7 +2578,13 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 						return
 					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "code": code, "message": message})
-				}); !ok {
+				})
+			if !ok {
+				return
+			}
+			if err := burn(); err != nil {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 				return
 			}
 		}

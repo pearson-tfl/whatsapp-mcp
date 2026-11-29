@@ -1,7 +1,9 @@
+import hashlib
 import json
 import os
 import os.path
 import sqlite3
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -1149,8 +1151,18 @@ def send_audio_message(
             return False, f"Media file not found: {media_path}"
 
         if not media_path.endswith(".ogg") and (decision_code or request_approval):
-            # Each conversion writes a new file, so it could never match its code.
-            return False, "On a gated bridge pass an Opus .ogg file: convert it first, then ask with that file"
+            # The gate hashes the path and bytes, so the ask and the coded send
+            # must carry one file: convert once, to a name keyed by the source.
+            with open(media_path, "rb") as f:
+                key = hashlib.sha256(f.read()).hexdigest()[:16]
+            converted = os.path.join(tempfile.gettempdir(), f"whatsapp-mcp-gate-{key}.ogg")
+            try:
+                if not os.path.isfile(converted):
+                    audio.convert_to_opus_ogg(media_path, converted + ".part.ogg")
+                    os.replace(converted + ".part.ogg", converted)
+            except Exception as e:
+                return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
+            media_path = converted
 
         if not media_path.endswith(".ogg"):
             try:

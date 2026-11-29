@@ -465,8 +465,7 @@ def send_audio_message(
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the audio file to send (will be converted to Opus .ogg if it's not a .ogg file;
-                    on a gated bridge pass a .ogg, since each conversion makes a new file)
+        media_path: The absolute path to the audio file to send (will be converted to Opus .ogg if it's not a .ogg file)
         decision_code: John's code approving this exact send, required by a bridge with
                        the send gate on (his personal number). Resend the same arguments.
         request_approval: On a gated bridge, send John this exact draft with a decision code
