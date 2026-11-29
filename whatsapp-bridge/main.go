@@ -1079,6 +1079,9 @@ type SendMessageRequest struct {
 	// text must contain a matching "@<number>" token for each entry, or the
 	// mention won't render on recipients' devices.
 	Mentions []string `json:"mentions,omitempty"`
+	// DecisionCode is John's approval for this exact request when the send
+	// gate is on (send_gate.go); it is not part of what is hashed or sent.
+	DecisionCode string `json:"decision_code,omitempty"`
 }
 
 // MarkReadRequest is the request body for the /api/mark-read endpoint.
@@ -1096,6 +1099,8 @@ type ReactRequest struct {
 	FromMe    bool    `json:"from_me"`    // whether the reacted-to message was sent by us
 	SenderJID string  `json:"sender_jid"` // full JID of the reacted-to message's sender
 	Emoji     *string `json:"emoji"`      // reaction emoji; empty string removes the reaction
+	// DecisionCode: as SendMessageRequest.DecisionCode.
+	DecisionCode string `json:"decision_code,omitempty"`
 }
 
 // classifyMediaPath maps a file extension to (whatsmeow upload type, MIME
@@ -2270,6 +2275,12 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 		return withAuth(token, allowedHosts, h)
 	}
 	mux := http.NewServeMux()
+	gate := loadSendGate()
+	chatName := func(jid string) string {
+		var name string
+		_ = messageStore.db.QueryRow("SELECT COALESCE(name,'') FROM chats WHERE jid = ?", jid).Scan(&name)
+		return name
+	}
 
 	// On-demand history sync endpoint (see history_ondemand.go)
 	registerHistoryEndpoint(mux, auth, client, messageStore)
@@ -2289,8 +2300,9 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 		_ = json.NewEncoder(w).Encode(status)
 	}))
 
-	// Handler for sending messages
-	mux.HandleFunc("/api/send", auth(func(w http.ResponseWriter, r *http.Request) {
+	// Handler for sending messages; with the send gate on it also serves
+	// /api/send/ask, which asks John for a code for the same body.
+	sendHandler := auth(func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -2335,6 +2347,30 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			resolvedMediaPath = canonical
 		}
 
+		if gate != nil {
+			code := req.DecisionCode
+			req.DecisionCode = ""
+			digest, err := gateDigest("send", req, resolvedMediaPath)
+			if err == nil && r.URL.Path == "/api/send/ask" {
+				code, err = gate.ask("send", digest, sendPreview(port, chatName(req.Recipient), req, resolvedMediaPath))
+				if err == nil {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "code": code,
+						"message": fmt.Sprintf("Sent John the draft with code %s. Once decision_code.py peek %s exits 0, resend this exact body to /api/send with \"decision_code\":\"%s\".", code, code, code)})
+					return
+				}
+			} else if err == nil {
+				err = gate.approve("/api/send", code, digest)
+			}
+			if err != nil {
+				fmt.Printf("← %s gate refused: %v\n", r.URL.Path, err)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(SendMessageResponse{Success: false, Message: err.Error()})
+				return
+			}
+		}
+
 		// Avoid logging req.Message verbatim — it's user content and may
 		// contain secrets the user pasted into a chat.
 		fmt.Printf("→ /api/send recipient=%q message_len=%d has_media=%v\n",
@@ -2356,7 +2392,11 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			Success: success,
 			Message: message,
 		})
-	}))
+	})
+	mux.HandleFunc("/api/send", sendHandler)
+	if gate != nil {
+		mux.HandleFunc("/api/send/ask", sendHandler)
+	}
 
 	// Handler for explicitly sending read receipts for selected messages.
 	mux.HandleFunc("/api/mark-read", auth(func(w http.ResponseWriter, r *http.Request) {
@@ -2468,8 +2508,9 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 		_ = json.NewEncoder(w).Encode(SendMessageResponse{Success: true, Message: "Messages marked as read"})
 	}))
 
-	// Handler for sending (or removing) emoji reactions
-	mux.HandleFunc("/api/react", auth(func(w http.ResponseWriter, r *http.Request) {
+	// Handler for sending (or removing) emoji reactions; /api/react/ask as
+	// /api/send/ask.
+	reactHandler := auth(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -2508,15 +2549,40 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			}
 			senderJID = chatJID
 		}
-		msg := client.BuildReaction(chatJID, senderJID, req.MessageID, *req.Emoji)
 		w.Header().Set("Content-Type", "application/json")
+		if gate != nil {
+			code := req.DecisionCode
+			req.DecisionCode = ""
+			digest, err := gateDigest("react", req, "")
+			if err == nil && r.URL.Path == "/api/react/ask" {
+				code, err = gate.ask("react", digest, reactPreview(port, chatName(req.Recipient), req))
+				if err == nil {
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "code": code,
+						"message": fmt.Sprintf("Sent John the reaction with code %s. Once decision_code.py peek %s exits 0, resend this exact body to /api/react with \"decision_code\":\"%s\".", code, code, code)})
+					return
+				}
+			} else if err == nil {
+				err = gate.approve("/api/react", code, digest)
+			}
+			if err != nil {
+				fmt.Printf("← %s gate refused: %v\n", r.URL.Path, err)
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				return
+			}
+		}
+		msg := client.BuildReaction(chatJID, senderJID, req.MessageID, *req.Emoji)
 		if _, err := client.SendMessage(context.Background(), chatJID, msg); err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
-	}))
+	})
+	mux.HandleFunc("/api/react", reactHandler)
+	if gate != nil {
+		mux.HandleFunc("/api/react/ask", reactHandler)
+	}
 
 	// Handler for downloading media
 	mux.HandleFunc("/api/download", auth(func(w http.ResponseWriter, r *http.Request) {

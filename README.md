@@ -394,6 +394,7 @@ Copy `.env.example` to `.env` and configure as needed:
 | `WHATSAPP_API_URL`     | `http://localhost:8080/api`              | Go bridge REST API URL                       |
 | `WHATSAPP_BRIDGE_TOKEN` | generated next to `WHATSMEOW_DB_PATH` as `.bridge-token` | Bearer token for bridge REST calls; also signed onto outbound webhook POSTs |
 | `WHATSAPP_MEDIA_ROOTS` | `~/.local/share/whatsapp-mcp/outbox`     | Path-list of directories allowed for outbound media files |
+| `WHATSAPP_SEND_GATE`   | unset (no gate)                          | Path to a `decision_code.py`; every send then needs the owner's decision code for its exact bytes (see "Send gate" below) |
 | `WHATSAPP_DEVICE_NAME` | `whatsmeow` (whatsmeow default)          | Label shown for this connection under WhatsApp > Linked Devices. Set to a recognisable name. Applies at pair time only (re-pair to change) |
 | `WHATSAPP_MCP_TRANSPORT` | `stdio`                                | MCP transport to serve clients: `stdio`, `http`, or `sse` |
 | `WHATSAPP_MCP_HOST`    | `127.0.0.1`                              | Bind address for the `http`/`sse` transports |
@@ -461,6 +462,29 @@ Outbound `media_path` values are confined to `WHATSAPP_MEDIA_ROOTS`. The default
 outbox is `~/.local/share/whatsapp-mcp/outbox`, created on bridge startup. Move
 files there before calling `send_file` or `send_audio_message`, or set
 `WHATSAPP_MEDIA_ROOTS` to a colon-separated list of absolute directories.
+
+### Send gate (owner's decision code per message)
+
+With `WHATSAPP_SEND_GATE` set to a `decision_code.py` (an `ask`/`check`
+helper that messages the account owner a code and reads their yes), the
+bridge sends nothing on `/api/send` or `/api/react` without a
+`decision_code`:
+
+1. POST the exact body to `/api/send/ask` (or `/api/react/ask`). The bridge
+   sends the owner a preview of that request through `decision_code.py ask`
+   and records a sha256 of the recipient, text, reply target, mentions and
+   attachment bytes under the code it returns. The MCP send tools do this
+   with `request_approval=True`.
+2. Wait for the owner's yes (`decision_code.py peek <code>`).
+3. POST the same body to `/api/send` with `"decision_code": "<code>"` (the
+   MCP tools' `decision_code` argument). Any change to the body or the
+   attachment is refused and needs a new code. The bridge then runs
+   `decision_code.py check` once, which burns the code, and sends.
+
+Refusals return 403 with the reason. The preview names an attachment but
+does not show it. The bridge runs the helper with `python3` from its `PATH`
+and keeps its records in `store/send-gate/`. Unset, the bridge sends as
+before.
 
 ### Run automatically on macOS
 

@@ -1,0 +1,321 @@
+package main
+
+import (
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const gateToken = "supersecrettoken1234567890abcdef"
+
+// stubDecisionCode stands in for Agent-Harness-Reconfig's
+// ops/pm-notify/decision_code.py: `ask -` saves stdin and prints the code
+// in $STUB_DIR/code; `check CODE` exits with $STUB_DIR/check-CODE (1,
+// still waiting, when absent) and, on 0, burns the code so the next check
+// exits 2.
+const stubDecisionCode = `import os, pathlib, sys
+d = pathlib.Path(os.environ["STUB_DIR"])
+cmd = sys.argv[1]
+if cmd == "ask":
+    (d / "asked.txt").write_text(sys.stdin.read())
+    print((d / "code").read_text().strip())
+    sys.exit(0)
+code = sys.argv[2]
+with open(d / "calls.txt", "a") as f:
+    f.write("%s %s\n" % (cmd, code))
+if (d / ("used-" + code)).exists():
+    print("refused %s: already used" % code); sys.exit(2)
+f = d / ("check-" + code)
+rc = int(f.read_text()) if f.exists() else 1
+print({0: "accepted", 1: "waiting", 2: "refused", 3: "declined"}[rc] + " " + code)
+if rc == 0 and cmd == "check":
+    (d / ("used-" + code)).touch()
+sys.exit(rc)
+`
+
+// gateEnv turns the gate on with the stub, in a scratch working directory
+// (the gate keeps its records under store/), and returns the stub's folder.
+func gateEnv(t *testing.T, code string) string {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	dir := t.TempDir()
+	script := filepath.Join(dir, "decision_code.py")
+	if err := os.WriteFile(script, []byte(stubDecisionCode), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "code"), []byte(code), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WHATSAPP_SEND_GATE", script)
+	t.Setenv("STUB_DIR", dir)
+	return dir
+}
+
+func gatePost(t *testing.T, h http.Handler, path, body string) (int, string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+gateToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	return resp.Code, resp.Body.String()
+}
+
+func gateMux(t *testing.T, roots []string) http.Handler {
+	return newRESTMux(newTestClient(&mockLIDStore{}), newTestMessageStore(t), 8080, gateToken, roots)
+}
+
+const draft = `{"recipient":"15551234567@s.whatsapp.net","message":"See you at 3"}`
+
+func withCode(body, code string) string {
+	return strings.TrimSuffix(body, "}") + `,"decision_code":"` + code + `"}`
+}
+
+func TestSendGate_SendWithoutCodeIsRefused(t *testing.T) {
+	gateEnv(t, "RVAW")
+	status, body := gatePost(t, gateMux(t, nil), "/api/send", draft)
+	if status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403; body %s", status, body)
+	}
+	if !strings.Contains(body, "decision code") || !strings.Contains(body, "/api/send/ask") {
+		t.Fatalf("refusal does not tell the agent how to get a code: %s", body)
+	}
+}
+
+func TestSendGate_OffWhenUnconfigured(t *testing.T) {
+	t.Setenv("WHATSAPP_SEND_GATE", "")
+	status, body := gatePost(t, gateMux(t, nil), "/api/send", draft)
+	if status == http.StatusForbidden {
+		t.Fatalf("an ungated bridge refused a send: %s", body)
+	}
+}
+
+// ask then send with John's approved code reaches the WhatsApp send (the
+// test client is not connected, so that send itself fails with 500).
+func TestSendGate_ApprovedCodeSends(t *testing.T) {
+	dir := gateEnv(t, "RVAW")
+	h := gateMux(t, nil)
+	status, body := gatePost(t, h, "/api/send/ask", draft)
+	if status != http.StatusOK {
+		t.Fatalf("ask status = %d; body %s", status, body)
+	}
+	var asked struct {
+		Success bool   `json:"success"`
+		Code    string `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(body), &asked); err != nil || !asked.Success || asked.Code != "RVAW" {
+		t.Fatalf("ask reply = %s", body)
+	}
+	preview, _ := os.ReadFile(filepath.Join(dir, "asked.txt"))
+	for _, want := range []string{"15551234567@s.whatsapp.net", "See you at 3", "8080"} {
+		if !strings.Contains(string(preview), want) {
+			t.Errorf("John's preview lacks %q:\n%s", want, preview)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(dir, "check-RVAW"), []byte("0"), 0o600)
+
+	status, body = gatePost(t, h, "/api/send", withCode(draft, "rvaw"))
+	if status == http.StatusForbidden {
+		t.Fatalf("approved send refused: %s", body)
+	}
+	calls, _ := os.ReadFile(filepath.Join(dir, "calls.txt"))
+	if string(calls) != "check RVAW\n" {
+		t.Fatalf("decision_code calls = %q, want one check", calls)
+	}
+
+	// The code is burned: the same send again is refused.
+	status, body = gatePost(t, h, "/api/send", withCode(draft, "RVAW"))
+	if status != http.StatusForbidden || !strings.Contains(body, "already used") {
+		t.Fatalf("reused code: status %d body %s", status, body)
+	}
+}
+
+func TestSendGate_RefusesUnapprovedAndUnknownCodes(t *testing.T) {
+	dir := gateEnv(t, "RVAW")
+	h := gateMux(t, nil)
+	if status, body := gatePost(t, h, "/api/send/ask", draft); status != http.StatusOK {
+		t.Fatalf("ask: %d %s", status, body)
+	}
+	cases := []struct {
+		name, code, check, want string
+	}{
+		{"waiting for John", "RVAW", "", "waiting"},
+		{"declined", "RVAW", "3", "declined"},
+		{"expired or dead", "RVAW", "2", "refused"},
+		{"never asked on this bridge", "KXQP", "0", "no draft"},
+		{"not a code", "--help", "0", "not a decision code"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := filepath.Join(dir, "check-"+tc.code)
+			if tc.check != "" {
+				_ = os.WriteFile(f, []byte(tc.check), 0o600)
+				defer os.Remove(f)
+			}
+			status, body := gatePost(t, h, "/api/send", withCode(draft, tc.code))
+			if status != http.StatusForbidden || !strings.Contains(body, tc.want) {
+				t.Fatalf("status %d body %s, want 403 containing %q", status, body, tc.want)
+			}
+		})
+	}
+}
+
+func TestSendGate_ChangedBytesNeedANewCode(t *testing.T) {
+	dir := gateEnv(t, "RVAW")
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	pic := filepath.Join(root, "pic.jpg")
+	_ = os.WriteFile(pic, []byte("first"), 0o600)
+	h := gateMux(t, []string{root})
+	withPic := `{"recipient":"15551234567@s.whatsapp.net","message":"See you at 3","media_path":"` + pic + `"}`
+	if status, body := gatePost(t, h, "/api/send/ask", withPic); status != http.StatusOK {
+		t.Fatalf("ask: %d %s", status, body)
+	}
+	preview, _ := os.ReadFile(filepath.Join(dir, "asked.txt"))
+	if !strings.Contains(string(preview), "pic.jpg") {
+		t.Errorf("preview does not name the attachment:\n%s", preview)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "check-RVAW"), []byte("0"), 0o600)
+
+	changed := map[string]string{
+		"text":      strings.Replace(withPic, "at 3", "at 4", 1),
+		"recipient": strings.Replace(withPic, "15551234567", "15559999999", 1),
+		"reply-to":  strings.TrimSuffix(withPic, "}") + `,"quoted_message_id":"3AAB"}`,
+	}
+	for name, body := range changed {
+		status, reply := gatePost(t, h, "/api/send", withCode(body, "RVAW"))
+		if status != http.StatusForbidden || !strings.Contains(reply, "differs") {
+			t.Errorf("%s changed: status %d body %s", name, status, reply)
+		}
+	}
+	_ = os.WriteFile(pic, []byte("second"), 0o600)
+	status, reply := gatePost(t, h, "/api/send", withCode(withPic, "RVAW"))
+	if status != http.StatusForbidden || !strings.Contains(reply, "differs") {
+		t.Errorf("attachment changed: status %d body %s", status, reply)
+	}
+	// None of those refusals reached check, so the code is still unburned.
+	if calls, _ := os.ReadFile(filepath.Join(dir, "calls.txt")); len(calls) != 0 {
+		t.Errorf("a changed send ran decision_code: %q", calls)
+	}
+}
+
+func TestSendGate_ReactionNeedsACode(t *testing.T) {
+	dir := gateEnv(t, "RVAW")
+	h := gateMux(t, nil)
+	react := `{"recipient":"15551234567@s.whatsapp.net","message_id":"3AABCDEF01234567","emoji":"👍"}`
+	if status, body := gatePost(t, h, "/api/react", react); status != http.StatusForbidden || !strings.Contains(body, "/api/react/ask") {
+		t.Fatalf("uncoded reaction: status %d body %s", status, body)
+	}
+	if status, body := gatePost(t, h, "/api/react/ask", react); status != http.StatusOK {
+		t.Fatalf("react ask: %d %s", status, body)
+	}
+	preview, _ := os.ReadFile(filepath.Join(dir, "asked.txt"))
+	if !strings.Contains(string(preview), "👍") || !strings.Contains(string(preview), "3AABCDEF01234567") {
+		t.Errorf("reaction preview:\n%s", preview)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "check-RVAW"), []byte("0"), 0o600)
+	other := strings.Replace(react, "👍", "❤️", 1)
+	if status, body := gatePost(t, h, "/api/react", withCode(other, "RVAW")); status != http.StatusForbidden || !strings.Contains(body, "differs") {
+		t.Fatalf("changed emoji: status %d body %s", status, body)
+	}
+	if status, body := gatePost(t, h, "/api/react", withCode(react, "RVAW")); status == http.StatusForbidden {
+		t.Fatalf("approved reaction refused: %s", body)
+	}
+}
+
+// TestSendGate_RealDecisionCode runs the gate against a real
+// decision_code.py (SEND_GATE_E2E_SCRIPT names it) with a throwaway state
+// folder, a throwaway approvals store, and a stub in place of the agent
+// bridge, so nothing reaches WhatsApp. Skipped when unset.
+func TestSendGate_RealDecisionCode(t *testing.T) {
+	script := os.Getenv("SEND_GATE_E2E_SCRIPT")
+	if script == "" {
+		t.Skip("SEND_GATE_E2E_SCRIPT not set")
+	}
+	t.Chdir(t.TempDir())
+	state := t.TempDir()
+	var johnJID, askBody string
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct{ Recipient, Message string }
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		johnJID, askBody = p.Recipient, p.Message
+		_, _ = w.Write([]byte(`{"success":true,"id":"ASKID1"}`))
+	}))
+	defer stub.Close()
+	db, err := sql.Open("sqlite3", filepath.Join(state, "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE messages (chat_jid TEXT, sender TEXT, content TEXT,
+		timestamp TEXT, is_from_me BOOLEAN, quoted_message_id TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WHATSAPP_SEND_GATE", script)
+	t.Setenv("SIGNAL_WA_STATE_DIR", state)
+	t.Setenv("SIGNAL_WA_DB", filepath.Join(state, "messages.db"))
+	t.Setenv("SIGNAL_WA_BRIDGE_URL", stub.URL)
+	h := gateMux(t, nil)
+
+	status, body := gatePost(t, h, "/api/send/ask", draft)
+	var asked struct{ Code string }
+	_ = json.Unmarshal([]byte(body), &asked)
+	if status != http.StatusOK || asked.Code == "" {
+		t.Fatalf("ask: %d %s", status, body)
+	}
+	if !strings.Contains(askBody, "See you at 3") || !strings.Contains(askBody, "Decision code: "+asked.Code) {
+		t.Fatalf("John was asked: %q", askBody)
+	}
+	if status, body := gatePost(t, h, "/api/send", withCode(draft, asked.Code)); status != http.StatusForbidden || !strings.Contains(body, "waiting") {
+		t.Fatalf("before John answers: %d %s", status, body)
+	}
+	reply := func(content string) {
+		_, err := db.Exec(`INSERT INTO messages VALUES (?, ?, ?, ?, 0, '')`, johnJID,
+			strings.SplitN(johnJID, "@", 2)[0], content, time.Now().UTC().Add(time.Second).Format(time.RFC3339))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	reply("no " + asked.Code)
+	if status, body := gatePost(t, h, "/api/send", withCode(draft, asked.Code)); status != http.StatusForbidden || !strings.Contains(body, "declined") {
+		t.Fatalf("John declined: %d %s", status, body)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	reply("yes " + asked.Code)
+	changed := strings.Replace(draft, "at 3", "at 4", 1)
+	if status, body := gatePost(t, h, "/api/send", withCode(changed, asked.Code)); status != http.StatusForbidden || !strings.Contains(body, "differs") {
+		t.Fatalf("changed text: %d %s", status, body)
+	}
+	if status, body := gatePost(t, h, "/api/send", withCode(draft, asked.Code)); status == http.StatusForbidden {
+		t.Fatalf("approved send refused: %s", body)
+	}
+	if _, err := os.Stat(filepath.Join(state, "decisions", "used", asked.Code+".json")); err != nil {
+		t.Fatalf("decision_code.py did not burn the code: %v", err)
+	}
+	if status, body := gatePost(t, h, "/api/send", withCode(draft, asked.Code)); status != http.StatusForbidden || !strings.Contains(body, "already used") {
+		t.Fatalf("reused code: %d %s", status, body)
+	}
+
+	// A second ask, aged past decision_code.py's 24 hours, is dead.
+	status, body = gatePost(t, h, "/api/send/ask", draft)
+	_ = json.Unmarshal([]byte(body), &asked)
+	rec := filepath.Join(state, "decisions", asked.Code+".json")
+	raw, err := os.ReadFile(rec)
+	if status != http.StatusOK || err != nil {
+		t.Fatalf("second ask: %d %s %v", status, body, err)
+	}
+	var r map[string]any
+	_ = json.Unmarshal(raw, &r)
+	r["asked"] = time.Now().UTC().Add(-25 * time.Hour).Format(time.RFC3339)
+	raw, _ = json.Marshal(r)
+	_ = os.WriteFile(rec, raw, 0o600)
+	reply("yes " + asked.Code)
+	if status, body := gatePost(t, h, "/api/send", withCode(draft, asked.Code)); status != http.StatusForbidden || !strings.Contains(body, "older than") {
+		t.Fatalf("expired code: %d %s", status, body)
+	}
+}

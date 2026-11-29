@@ -1,0 +1,208 @@
+package main
+
+// Send gate: every outbound send waits for the account owner's decision
+// code for that exact message.
+//
+// When WHATSAPP_SEND_GATE names a decision_code.py (Agent-Harness-Reconfig
+// ops/pm-notify/decision_code.py, whose README section "Decision codes" holds
+// the approval rule), /api/send and /api/react send nothing without a
+// decision_code. The code comes from /api/send/ask or /api/react/ask: the
+// bridge writes the owner a preview of the exact request, sends it through
+// `decision_code.py ask -`, and records a sha256 of the request (recipient,
+// text, reply target, mentions, and the attachment's bytes) under the code.
+// A send carrying the code must hash to the same value, so any change needs a
+// new code; then `decision_code.py check` runs once, right before the send,
+// and burns the code. Unset, the bridge sends as before.
+//
+// Like the bridge token, this stops an agent's mistakes, not a hostile
+// process running as the same user.
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+type sendGate struct {
+	script string // decision_code.py
+	dir    string // one <CODE>.json per ask, holding the request's sha256
+}
+
+// decision_code.py's alphabet: no I, O, 0 or 1.
+var decisionCodePattern = regexp.MustCompile(`^[A-HJ-NP-Z2-9]{4}$`)
+
+func loadSendGate() *sendGate {
+	script := strings.TrimSpace(os.Getenv("WHATSAPP_SEND_GATE"))
+	if script == "" {
+		return nil
+	}
+	return &sendGate{script: script, dir: filepath.Join("store", "send-gate")}
+}
+
+type gateRecord struct {
+	Code   string `json:"code"`
+	SHA256 string `json:"sha256"`
+	Kind   string `json:"kind"`
+	Asked  string `json:"asked"`
+}
+
+// digest hashes the request as sent (decision_code cleared by the caller)
+// and the bytes of its attachment, if any.
+func gateDigest(kind string, req any, mediaPath string) (string, error) {
+	h := sha256.New()
+	b, err := json.Marshal(struct {
+		Kind string `json:"kind"`
+		Req  any    `json:"req"`
+	}{kind, req})
+	if err != nil {
+		return "", err
+	}
+	h.Write(b)
+	if mediaPath != "" {
+		f, err := os.Open(mediaPath)
+		if err != nil {
+			return "", fmt.Errorf("cannot read the attachment: %w", err)
+		}
+		defer f.Close()
+		if _, err := io.Copy(h, f); err != nil {
+			return "", fmt.Errorf("cannot read the attachment: %w", err)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// run calls decision_code.py and returns its exit code and first stdout line.
+func (g *sendGate) run(stdin string, args ...string) (int, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", append([]string{g.script}, args...)...)
+	cmd.Stdin = strings.NewReader(stdin)
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	err := cmd.Run()
+	line := strings.TrimSpace(strings.SplitN(strings.TrimSpace(out.String()), "\n", 2)[0])
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), line, nil
+	}
+	if err != nil {
+		return -1, "", fmt.Errorf("cannot run %s: %v %s", g.script, err, strings.TrimSpace(errOut.String()))
+	}
+	return 0, line, nil
+}
+
+// ask sends the owner the preview with a fresh code and records the
+// request's digest under it.
+func (g *sendGate) ask(kind, digest, preview string) (string, error) {
+	rc, code, err := g.run(preview, "ask", "-")
+	if err != nil {
+		return "", err
+	}
+	if rc != 0 || !decisionCodePattern.MatchString(code) {
+		return "", fmt.Errorf("decision_code.py ask failed (exit %d): %s", rc, code)
+	}
+	if err := os.MkdirAll(filepath.Join(g.dir, "used"), 0o700); err != nil {
+		return "", err
+	}
+	rec, _ := json.Marshal(gateRecord{code, digest, kind, time.Now().UTC().Format(time.RFC3339)})
+	if err := os.WriteFile(filepath.Join(g.dir, code+".json"), rec, 0o600); err != nil {
+		return "", fmt.Errorf("asked John under %s but cannot record it: %w", code, err)
+	}
+	return code, nil
+}
+
+// approve returns nil only when code was asked on this bridge for exactly
+// this digest and decision_code.py check accepts (and burns) it. Call it last,
+// right before sending.
+func (g *sendGate) approve(endpoint, code, digest string) error {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	if code == "" {
+		return fmt.Errorf("this bridge sends only with John's decision code for this exact message: POST the same body to %s/ask, which sends him the draft with a code, wait for his yes (decision_code.py peek <code>), then resend the same body with \"decision_code\"", endpoint)
+	}
+	if !decisionCodePattern.MatchString(code) {
+		return fmt.Errorf("%q is not a decision code; get one from %s/ask", code, endpoint)
+	}
+	raw, err := os.ReadFile(filepath.Join(g.dir, code+".json"))
+	if errors.Is(err, os.ErrNotExist) {
+		if _, usedErr := os.Stat(filepath.Join(g.dir, "used", code+".json")); usedErr == nil {
+			return fmt.Errorf("refused %s: already used; get a new code from %s/ask", code, endpoint)
+		}
+		return fmt.Errorf("no draft was asked under %s on this bridge; get a code for this message from %s/ask", code, endpoint)
+	}
+	var rec gateRecord
+	if err == nil {
+		err = json.Unmarshal(raw, &rec)
+	}
+	if err != nil {
+		return fmt.Errorf("the record for %s cannot be read: %v", code, err)
+	}
+	if rec.SHA256 != digest {
+		return fmt.Errorf("this message differs from the draft John was asked about under %s (recipient, text, reply, mentions or attachment changed); get a new code from %s/ask", code, endpoint)
+	}
+	rc, line, err := g.run("", "check", code)
+	if err != nil {
+		return err
+	}
+	switch rc {
+	case 0:
+		// Archived, not deleted; decision_code.py has burned the code itself.
+		_ = os.Rename(filepath.Join(g.dir, code+".json"), filepath.Join(g.dir, "used", code+".json"))
+		return nil
+	case 1:
+		return fmt.Errorf("%s; John has not approved yet: wait (decision_code.py peek %s) and resend", line, code)
+	case 3:
+		return fmt.Errorf("%s; do not send this draft", line)
+	default:
+		return fmt.Errorf("%s; get a new code from %s/ask", line, endpoint)
+	}
+}
+
+// sendPreview is the text the owner approves, built from the request itself.
+func sendPreview(port int, chatName string, req SendMessageRequest, mediaPath string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "An agent asks to send this from your number on WhatsApp bridge port %d.\n", port)
+	fmt.Fprintf(&b, "To: %s", req.Recipient)
+	if chatName != "" {
+		fmt.Fprintf(&b, " (%s)", chatName)
+	}
+	b.WriteString("\n")
+	if req.QuotedMessageID != "" {
+		fmt.Fprintf(&b, "In reply to message %s: %q\n", req.QuotedMessageID, req.QuotedContent)
+	}
+	if len(req.Mentions) > 0 {
+		fmt.Fprintf(&b, "Mentions: %s\n", strings.Join(req.Mentions, ", "))
+	}
+	if mediaPath != "" {
+		size := int64(-1)
+		if fi, err := os.Stat(mediaPath); err == nil {
+			size = fi.Size()
+		}
+		fmt.Fprintf(&b, "Attachment (not shown here): %s, %d bytes\n", filepath.Base(mediaPath), size)
+	}
+	fmt.Fprintf(&b, "\nMessage:\n%s", req.Message)
+	return b.String()
+}
+
+func reactPreview(port int, chatName string, req ReactRequest) string {
+	to := req.Recipient
+	if chatName != "" {
+		to += " (" + chatName + ")"
+	}
+	what := fmt.Sprintf("the reaction %s", *req.Emoji)
+	if *req.Emoji == "" {
+		what = "removal of your reaction"
+	}
+	return fmt.Sprintf("An agent asks to send %s from your number on WhatsApp bridge port %d.\nTo: %s\nOn message: %s",
+		what, port, to, req.MessageID)
+}

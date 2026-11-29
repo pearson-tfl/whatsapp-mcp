@@ -1045,13 +1045,15 @@ def send_message(
     quoted_sender_jid: str = "",
     quoted_content: str = "",
     mentions: list[str] | None = None,
+    decision_code: str = "",
+    request_approval: bool = False,
 ) -> tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
             return False, "Recipient must be provided"
 
-        url = f"{WHATSAPP_API_BASE_URL}/send"
+        url = f"{WHATSAPP_API_BASE_URL}/send" + ("/ask" if request_approval else "")
         payload: dict[str, Any] = {
             "recipient": recipient,
             "message": message,
@@ -1062,6 +1064,8 @@ def send_message(
             payload["quoted_content"] = quoted_content
         if mentions:
             payload["mentions"] = mentions
+        if decision_code:
+            payload["decision_code"] = decision_code
 
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
@@ -1080,7 +1084,9 @@ def send_message(
         return False, f"Unexpected error: {str(e)}"
 
 
-def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool, str]:
+def send_file(
+    recipient: str, media_path: str, caption: str = "", decision_code: str = "", request_approval: bool = False
+) -> tuple[bool, str]:
     """Send a media file (image, video, document) with an optional caption.
 
     The bridge populates the WA media-message Caption field from `message`, so
@@ -1098,10 +1104,12 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool,
         if not os.path.isfile(media_path):
             return False, f"Media file not found: {media_path}"
 
-        url = f"{WHATSAPP_API_BASE_URL}/send"
+        url = f"{WHATSAPP_API_BASE_URL}/send" + ("/ask" if request_approval else "")
         payload = {"recipient": recipient, "media_path": media_path}
         if caption:
             payload["message"] = caption
+        if decision_code:
+            payload["decision_code"] = decision_code
 
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
@@ -1120,7 +1128,9 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool,
         return False, f"Unexpected error: {str(e)}"
 
 
-def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
+def send_audio_message(
+    recipient: str, media_path: str, decision_code: str = "", request_approval: bool = False
+) -> tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
@@ -1138,8 +1148,10 @@ def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
             except Exception as e:
                 return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
 
-        url = f"{WHATSAPP_API_BASE_URL}/send"
+        url = f"{WHATSAPP_API_BASE_URL}/send" + ("/ask" if request_approval else "")
         payload = {"recipient": recipient, "media_path": media_path}
+        if decision_code:
+            payload["decision_code"] = decision_code
 
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
@@ -1164,6 +1176,8 @@ def send_reaction(
     emoji: str,
     from_me: bool = False,
     sender_jid: str = "",
+    decision_code: str = "",
+    request_approval: bool = False,
 ) -> tuple[bool, str]:
     """Send (or remove) a reaction to a WhatsApp message.
 
@@ -1184,7 +1198,7 @@ def send_reaction(
         if not message_id:
             return False, "Message ID must be provided"
 
-        url = f"{WHATSAPP_API_BASE_URL}/react"
+        url = f"{WHATSAPP_API_BASE_URL}/react" + ("/ask" if request_approval else "")
         payload: dict[str, Any] = {
             "recipient": recipient,
             "message_id": message_id,
@@ -1192,13 +1206,15 @@ def send_reaction(
             "from_me": from_me,
             "sender_jid": sender_jid,
         }
+        if decision_code:
+            payload["decision_code"] = decision_code
 
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
         if response.status_code == 200:
             result = response.json()
             if result.get("ok"):
-                return True, "Reaction sent"
+                return True, result.get("message", "Reaction sent")
             return False, result.get("error", "Unknown error")
         else:
             return False, f"Error: HTTP {response.status_code} - {response.text}"
