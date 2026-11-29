@@ -96,8 +96,26 @@ func TestSendGate_OffWhenUnconfigured(t *testing.T) {
 	}
 }
 
-// ask then send with John's approved code reaches the WhatsApp send (the
-// test client is not connected, so that send itself fails with 500).
+// sendNow runs the gate on a connected bridge (the test client never is) and
+// returns whether the send would go ahead, the reply, and the path it sends.
+func sendNow(t *testing.T, body string) (bool, string, string) {
+	t.Helper()
+	var req SendMessageRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
+	}
+	code := req.DecisionCode
+	req.DecisionCode = ""
+	r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/send", nil)
+	var said string
+	path, cleanup, ok := loadSendGate().pass(r, "send", code, req, req.MediaPath,
+		func() string { return "" }, true, func(_ int, _, message string) { said = message })
+	if ok {
+		t.Cleanup(cleanup)
+	}
+	return ok, said, path
+}
+
 func TestSendGate_ApprovedCodeSends(t *testing.T) {
 	dir := gateEnv(t, "RVAW")
 	h := gateMux(t, nil)
@@ -120,15 +138,22 @@ func TestSendGate_ApprovedCodeSends(t *testing.T) {
 	}
 	_ = os.WriteFile(filepath.Join(dir, "check-RVAW"), []byte("0"), 0o600)
 
-	status, body = gatePost(t, h, "/api/send", withCode(draft, "rvaw"))
-	if status == http.StatusForbidden {
-		t.Fatalf("approved send refused: %s", body)
+	// A disconnected bridge refuses before check, so the code stays usable.
+	status, body = gatePost(t, h, "/api/send", withCode(draft, "RVAW"))
+	if status != http.StatusForbidden || !strings.Contains(body, "not used") {
+		t.Fatalf("disconnected send: status %d body %s", status, body)
+	}
+	if calls, _ := os.ReadFile(filepath.Join(dir, "calls.txt")); len(calls) != 0 {
+		t.Fatalf("a disconnected send ran decision_code: %q", calls)
+	}
+
+	if ok, said, _ := sendNow(t, withCode(draft, "rvaw")); !ok {
+		t.Fatalf("approved send refused: %s", said)
 	}
 	calls, _ := os.ReadFile(filepath.Join(dir, "calls.txt"))
 	if string(calls) != "check RVAW\n" {
 		t.Fatalf("decision_code calls = %q, want one check", calls)
 	}
-
 	// The code is burned: the same send again is refused.
 	status, body = gatePost(t, h, "/api/send", withCode(draft, "RVAW"))
 	if status != http.StatusForbidden || !strings.Contains(body, "already used") {
@@ -138,8 +163,7 @@ func TestSendGate_ApprovedCodeSends(t *testing.T) {
 
 func TestSendGate_RefusesUnapprovedAndUnknownCodes(t *testing.T) {
 	dir := gateEnv(t, "RVAW")
-	h := gateMux(t, nil)
-	if status, body := gatePost(t, h, "/api/send/ask", draft); status != http.StatusOK {
+	if status, body := gatePost(t, gateMux(t, nil), "/api/send/ask", draft); status != http.StatusOK {
 		t.Fatalf("ask: %d %s", status, body)
 	}
 	cases := []struct {
@@ -158,9 +182,9 @@ func TestSendGate_RefusesUnapprovedAndUnknownCodes(t *testing.T) {
 				_ = os.WriteFile(f, []byte(tc.check), 0o600)
 				defer func() { _ = os.Remove(f) }()
 			}
-			status, body := gatePost(t, h, "/api/send", withCode(draft, tc.code))
-			if status != http.StatusForbidden || !strings.Contains(body, tc.want) {
-				t.Fatalf("status %d body %s, want 403 containing %q", status, body, tc.want)
+			ok, said, _ := sendNow(t, withCode(draft, tc.code))
+			if ok || !strings.Contains(said, tc.want) {
+				t.Fatalf("ok %v said %q, want a refusal containing %q", ok, said, tc.want)
 			}
 		})
 	}
@@ -202,6 +226,18 @@ func TestSendGate_ChangedBytesNeedANewCode(t *testing.T) {
 	if calls, _ := os.ReadFile(filepath.Join(dir, "calls.txt")); len(calls) != 0 {
 		t.Errorf("a changed send ran decision_code: %q", calls)
 	}
+
+	// Back to the approved bytes, the send goes ahead from a copy, so a
+	// rewrite of the source after the check does not change what is sent.
+	_ = os.WriteFile(pic, []byte("first"), 0o600)
+	ok, said, sent := sendNow(t, withCode(withPic, "RVAW"))
+	if !ok {
+		t.Fatalf("approved attachment refused: %s", said)
+	}
+	_ = os.WriteFile(pic, []byte("swapped"), 0o600)
+	if got, _ := os.ReadFile(sent); string(got) != "first" || sent == pic || filepath.Base(sent) != "pic.jpg" {
+		t.Errorf("sends %s holding %q, want a pic.jpg copy holding the approved bytes", sent, got)
+	}
 }
 
 func TestSendGate_ReactionNeedsACode(t *testing.T) {
@@ -223,8 +259,8 @@ func TestSendGate_ReactionNeedsACode(t *testing.T) {
 	if status, body := gatePost(t, h, "/api/react", withCode(other, "RVAW")); status != http.StatusForbidden || !strings.Contains(body, "differs") {
 		t.Fatalf("changed emoji: status %d body %s", status, body)
 	}
-	if status, body := gatePost(t, h, "/api/react", withCode(react, "RVAW")); status == http.StatusForbidden {
-		t.Fatalf("approved reaction refused: %s", body)
+	if status, body := gatePost(t, h, "/api/react", withCode(react, "RVAW")); status != http.StatusForbidden || !strings.Contains(body, "not used") {
+		t.Fatalf("approved reaction on a disconnected bridge: status %d body %s", status, body)
 	}
 }
 
@@ -271,8 +307,8 @@ func TestSendGate_RealDecisionCode(t *testing.T) {
 	if !strings.Contains(askBody, "See you at 3") || !strings.Contains(askBody, "Decision code: "+asked.Code) {
 		t.Fatalf("John was asked: %q", askBody)
 	}
-	if status, body := gatePost(t, h, "/api/send", withCode(draft, asked.Code)); status != http.StatusForbidden || !strings.Contains(body, "waiting") {
-		t.Fatalf("before John answers: %d %s", status, body)
+	if ok, said, _ := sendNow(t, withCode(draft, asked.Code)); ok || !strings.Contains(said, "waiting") {
+		t.Fatalf("before John answers: ok %v said %q", ok, said)
 	}
 	reply := func(content string) {
 		_, err := db.Exec(`INSERT INTO messages VALUES (?, ?, ?, ?, 0, '')`, johnJID,
@@ -282,8 +318,8 @@ func TestSendGate_RealDecisionCode(t *testing.T) {
 		}
 	}
 	reply("no " + asked.Code)
-	if status, body := gatePost(t, h, "/api/send", withCode(draft, asked.Code)); status != http.StatusForbidden || !strings.Contains(body, "declined") {
-		t.Fatalf("John declined: %d %s", status, body)
+	if ok, said, _ := sendNow(t, withCode(draft, asked.Code)); ok || !strings.Contains(said, "declined") {
+		t.Fatalf("John declined: ok %v said %q", ok, said)
 	}
 	time.Sleep(1100 * time.Millisecond)
 	reply("yes " + asked.Code)
@@ -291,8 +327,14 @@ func TestSendGate_RealDecisionCode(t *testing.T) {
 	if status, body := gatePost(t, h, "/api/send", withCode(changed, asked.Code)); status != http.StatusForbidden || !strings.Contains(body, "differs") {
 		t.Fatalf("changed text: %d %s", status, body)
 	}
-	if status, body := gatePost(t, h, "/api/send", withCode(draft, asked.Code)); status == http.StatusForbidden {
-		t.Fatalf("approved send refused: %s", body)
+	if status, body := gatePost(t, h, "/api/send", withCode(draft, asked.Code)); status != http.StatusForbidden || !strings.Contains(body, "not used") {
+		t.Fatalf("approved send on a disconnected bridge: %d %s", status, body)
+	}
+	if _, err := os.Stat(filepath.Join(state, "decisions", asked.Code+".json")); err != nil {
+		t.Fatalf("a disconnected send burned the code: %v", err)
+	}
+	if ok, said, _ := sendNow(t, withCode(draft, asked.Code)); !ok {
+		t.Fatalf("approved send refused: %s", said)
 	}
 	if _, err := os.Stat(filepath.Join(state, "decisions", "used", asked.Code+".json")); err != nil {
 		t.Fatalf("decision_code.py did not burn the code: %v", err)
@@ -315,7 +357,7 @@ func TestSendGate_RealDecisionCode(t *testing.T) {
 	raw, _ = json.Marshal(r)
 	_ = os.WriteFile(rec, raw, 0o600)
 	reply("yes " + asked.Code)
-	if status, body := gatePost(t, h, "/api/send", withCode(draft, asked.Code)); status != http.StatusForbidden || !strings.Contains(body, "older than") {
-		t.Fatalf("expired code: %d %s", status, body)
+	if ok, said, _ := sendNow(t, withCode(draft, asked.Code)); ok || !strings.Contains(said, "older than") {
+		t.Fatalf("expired code: ok %v said %q", ok, said)
 	}
 }

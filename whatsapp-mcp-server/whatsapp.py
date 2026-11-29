@@ -1038,6 +1038,14 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> dict[str, Any] | Non
             conn.close()
 
 
+def _gated(url: str, payload: dict[str, Any], decision_code: str, request_approval: bool) -> str:
+    """Apply the bridge's send gate (whatsapp-bridge/send_gate.go): the code
+    rides in the payload, and an approval request goes to the /ask twin."""
+    if decision_code:
+        payload["decision_code"] = decision_code
+    return url + "/ask" if request_approval else url
+
+
 def send_message(
     recipient: str,
     message: str,
@@ -1053,7 +1061,7 @@ def send_message(
         if not recipient:
             return False, "Recipient must be provided"
 
-        url = f"{WHATSAPP_API_BASE_URL}/send" + ("/ask" if request_approval else "")
+        url = f"{WHATSAPP_API_BASE_URL}/send"
         payload: dict[str, Any] = {
             "recipient": recipient,
             "message": message,
@@ -1064,9 +1072,8 @@ def send_message(
             payload["quoted_content"] = quoted_content
         if mentions:
             payload["mentions"] = mentions
-        if decision_code:
-            payload["decision_code"] = decision_code
 
+        url = _gated(url, payload, decision_code, request_approval)
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
         # Check if the request was successful
@@ -1104,13 +1111,12 @@ def send_file(
         if not os.path.isfile(media_path):
             return False, f"Media file not found: {media_path}"
 
-        url = f"{WHATSAPP_API_BASE_URL}/send" + ("/ask" if request_approval else "")
+        url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {"recipient": recipient, "media_path": media_path}
         if caption:
             payload["message"] = caption
-        if decision_code:
-            payload["decision_code"] = decision_code
 
+        url = _gated(url, payload, decision_code, request_approval)
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
         # Check if the request was successful
@@ -1142,17 +1148,20 @@ def send_audio_message(
         if not os.path.isfile(media_path):
             return False, f"Media file not found: {media_path}"
 
+        if not media_path.endswith(".ogg") and (decision_code or request_approval):
+            # Each conversion writes a new file, so it could never match its code.
+            return False, "On a gated bridge pass an Opus .ogg file: convert it first, then ask with that file"
+
         if not media_path.endswith(".ogg"):
             try:
                 media_path = audio.convert_to_opus_ogg_temp(media_path)
             except Exception as e:
                 return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
 
-        url = f"{WHATSAPP_API_BASE_URL}/send" + ("/ask" if request_approval else "")
+        url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {"recipient": recipient, "media_path": media_path}
-        if decision_code:
-            payload["decision_code"] = decision_code
 
+        url = _gated(url, payload, decision_code, request_approval)
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
         # Check if the request was successful
@@ -1198,7 +1207,7 @@ def send_reaction(
         if not message_id:
             return False, "Message ID must be provided"
 
-        url = f"{WHATSAPP_API_BASE_URL}/react" + ("/ask" if request_approval else "")
+        url = f"{WHATSAPP_API_BASE_URL}/react"
         payload: dict[str, Any] = {
             "recipient": recipient,
             "message_id": message_id,
@@ -1206,9 +1215,8 @@ def send_reaction(
             "from_me": from_me,
             "sender_jid": sender_jid,
         }
-        if decision_code:
-            payload["decision_code"] = decision_code
 
+        url = _gated(url, payload, decision_code, request_approval)
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
         if response.status_code == 200:

@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -122,34 +123,98 @@ func (g *sendGate) ask(kind, digest, preview string) (string, error) {
 	return code, nil
 }
 
-// approve returns nil only when code was asked on this bridge for exactly
-// this digest and decision_code.py check accepts (and burns) it. Call it last,
-// right before sending.
-func (g *sendGate) approve(endpoint, code, digest string) error {
+// gateReply answers a gated request: an error status with its reason, or
+// 200 with the code a successful ask drew.
+type gateReply func(status int, code, message string)
+
+// pass runs the gate for one /api/send, /api/react or /ask request. It
+// returns ok when the caller should send now, with the attachment path to
+// send (a snapshot of the bytes that were hashed) and a cleanup to run after
+// the send; otherwise it has already answered through reply.
+func (g *sendGate) pass(r *http.Request, kind, code string, req any, mediaPath string, preview func() string, connected bool, reply gateReply) (string, func(), bool) {
+	endpoint := strings.TrimSuffix(r.URL.Path, "/ask")
+	if endpoint != r.URL.Path {
+		digest, err := gateDigest(kind, req, mediaPath)
+		if err == nil {
+			code, err = g.ask(kind, digest, preview())
+		}
+		if err != nil {
+			reply(http.StatusForbidden, "", err.Error())
+			return "", nil, false
+		}
+		reply(http.StatusOK, code, fmt.Sprintf("Sent John this exact request with code %s. Once decision_code.py peek %s exits 0, resend the same body to %s with \"decision_code\":\"%s\".", code, code, endpoint, code))
+		return "", nil, false
+	}
 	code = strings.ToUpper(strings.TrimSpace(code))
+	sendPath, cleanup, err := g.prepare(endpoint, kind, code, req, mediaPath)
+	if err == nil && !connected {
+		cleanup()
+		err = fmt.Errorf("not connected to WhatsApp; code %s is not used, resend once the bridge is connected", code)
+	}
+	if err == nil {
+		if err = g.burn(endpoint, code); err != nil {
+			cleanup()
+		}
+	}
+	if err != nil {
+		reply(http.StatusForbidden, "", err.Error())
+		return "", nil, false
+	}
+	return sendPath, cleanup, true
+}
+
+// prepare checks, without burning anything, that code was asked on this
+// bridge for exactly this request. The attachment is copied first and the
+// copy is hashed and sent, so its bytes cannot change after the check.
+func (g *sendGate) prepare(endpoint, kind, code string, req any, mediaPath string) (string, func(), error) {
+	noop := func() {}
 	if code == "" {
-		return fmt.Errorf("this bridge sends only with John's decision code for this exact message: POST the same body to %s/ask, which sends him the draft with a code, wait for his yes (decision_code.py peek <code>), then resend the same body with \"decision_code\"", endpoint)
+		return "", noop, fmt.Errorf("this bridge sends only with John's decision code for this exact message: POST the same body to %s/ask, which sends him the draft with a code, wait for his yes (decision_code.py peek <code>), then resend the same body with \"decision_code\"", endpoint)
 	}
 	if !decisionCodePattern.MatchString(code) {
-		return fmt.Errorf("%q is not a decision code; get one from %s/ask", code, endpoint)
+		return "", noop, fmt.Errorf("%q is not a decision code; get one from %s/ask", code, endpoint)
 	}
 	raw, err := os.ReadFile(filepath.Join(g.dir, code+".json"))
 	if errors.Is(err, os.ErrNotExist) {
 		if _, usedErr := os.Stat(filepath.Join(g.dir, "used", code+".json")); usedErr == nil {
-			return fmt.Errorf("refused %s: already used; get a new code from %s/ask", code, endpoint)
+			return "", noop, fmt.Errorf("refused %s: already used; get a new code from %s/ask", code, endpoint)
 		}
-		return fmt.Errorf("no draft was asked under %s on this bridge; get a code for this message from %s/ask", code, endpoint)
+		return "", noop, fmt.Errorf("no draft was asked under %s on this bridge; get a code for this message from %s/ask", code, endpoint)
 	}
 	var rec gateRecord
 	if err == nil {
 		err = json.Unmarshal(raw, &rec)
 	}
 	if err != nil {
-		return fmt.Errorf("the record for %s cannot be read: %v", code, err)
+		return "", noop, fmt.Errorf("the record for %s cannot be read: %v", code, err)
 	}
-	if rec.SHA256 != digest {
-		return fmt.Errorf("this message differs from the draft John was asked about under %s (recipient, text, reply, mentions or attachment changed); get a new code from %s/ask", code, endpoint)
+	sendPath, cleanup := mediaPath, noop
+	if mediaPath != "" {
+		dir, err := os.MkdirTemp(g.dir, "sending-")
+		if err != nil {
+			return "", noop, err
+		}
+		cleanup = func() { _ = os.RemoveAll(dir) }
+		sendPath = filepath.Join(dir, filepath.Base(mediaPath))
+		if err := copyFile(mediaPath, sendPath); err != nil {
+			cleanup()
+			return "", noop, fmt.Errorf("cannot read the attachment: %w", err)
+		}
 	}
+	digest, err := gateDigest(kind, req, sendPath)
+	if err == nil && rec.SHA256 != digest {
+		err = fmt.Errorf("this message differs from the draft John was asked about under %s (recipient, text, reply, mentions or attachment changed); get a new code from %s/ask", code, endpoint)
+	}
+	if err != nil {
+		cleanup()
+		return "", noop, err
+	}
+	return sendPath, cleanup, nil
+}
+
+// burn runs decision_code.py check, which accepts and burns the code only
+// when John approved it.
+func (g *sendGate) burn(endpoint, code string) error {
 	rc, line, err := g.run("", "check", code)
 	if err != nil {
 		return err
@@ -166,6 +231,23 @@ func (g *sendGate) approve(endpoint, code, digest string) error {
 	default:
 		return fmt.Errorf("%s; get a new code from %s/ask", line, endpoint)
 	}
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 // sendPreview is the text the owner approves, built from the request itself.

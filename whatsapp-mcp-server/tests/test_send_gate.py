@@ -61,3 +61,39 @@ def test_send_reaction_request_approval_returns_the_code(monkeypatch):
     whatsapp.send_reaction("15551234567@s.whatsapp.net", "3AAB", "👍", decision_code="RVAW")
     assert calls[1]["url"].endswith("/react")
     assert calls[1]["json"]["decision_code"] == "RVAW"
+
+
+def test_audio_needs_an_ogg_on_a_gated_bridge(monkeypatch, tmp_path):
+    media = tmp_path / "note.mp3"
+    media.write_bytes(b"ID3")
+    calls = _capture(monkeypatch, {"success": True, "message": "ok"})
+    success, message = whatsapp.send_audio_message("15551234567@s.whatsapp.net", str(media), request_approval=True)
+    assert success is False
+    assert ".ogg" in message
+    assert calls == []
+
+
+def test_tools_forward_the_gate_arguments(monkeypatch):
+    import main
+
+    seen = {}
+
+    def record(name):
+        def fake(*args):
+            seen[name] = args
+            return True, "ok"
+
+        return fake
+
+    monkeypatch.setattr(main, "whatsapp_send_message", record("message"))
+    monkeypatch.setattr(main, "whatsapp_send_file", record("file"))
+    monkeypatch.setattr(main, "whatsapp_audio_voice_message", record("audio"))
+    monkeypatch.setattr(main, "whatsapp_send_reaction", record("reaction"))
+    main.send_message("15551234567", "hi", decision_code="RVAW")
+    main.send_file("15551234567", "/x.jpg", "cap", request_approval=True)
+    main.send_audio_message("15551234567", "/x.ogg", decision_code="RVAW")
+    main.send_reaction("15551234567", "3AAB", "👍", request_approval=True)
+    assert seen["message"][-2:] == ("RVAW", False)
+    assert seen["file"][-2:] == ("", True)
+    assert seen["audio"][-2:] == ("RVAW", False)
+    assert seen["reaction"][-2:] == ("", True)

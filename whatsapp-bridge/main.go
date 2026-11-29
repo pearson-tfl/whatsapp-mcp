@@ -2350,25 +2350,21 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 		if gate != nil {
 			code := req.DecisionCode
 			req.DecisionCode = ""
-			digest, err := gateDigest("send", req, resolvedMediaPath)
-			if err == nil && r.URL.Path == "/api/send/ask" {
-				code, err = gate.ask("send", digest, sendPreview(port, chatName(req.Recipient), req, resolvedMediaPath))
-				if err == nil {
+			sendPath, cleanup, ok := gate.pass(r, "send", code, req, resolvedMediaPath,
+				func() string { return sendPreview(port, chatName(req.Recipient), req, resolvedMediaPath) },
+				client.IsConnected(), func(status int, code, message string) {
+					if status != http.StatusOK {
+						fmt.Printf("← %s gate refused: %s\n", r.URL.Path, message)
+					}
 					w.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "code": code,
-						"message": fmt.Sprintf("Sent John the draft with code %s. Once decision_code.py peek %s exits 0, resend this exact body to /api/send with \"decision_code\":\"%s\".", code, code, code)})
-					return
-				}
-			} else if err == nil {
-				err = gate.approve("/api/send", code, digest)
-			}
-			if err != nil {
-				fmt.Printf("← %s gate refused: %v\n", r.URL.Path, err)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(SendMessageResponse{Success: false, Message: err.Error()})
+					w.WriteHeader(status)
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": status == http.StatusOK, "code": code, "message": message})
+				})
+			if !ok {
 				return
 			}
+			defer cleanup()
+			resolvedMediaPath = sendPath
 		}
 
 		// Avoid logging req.Message verbatim — it's user content and may
@@ -2553,21 +2549,17 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 		if gate != nil {
 			code := req.DecisionCode
 			req.DecisionCode = ""
-			digest, err := gateDigest("react", req, "")
-			if err == nil && r.URL.Path == "/api/react/ask" {
-				code, err = gate.ask("react", digest, reactPreview(port, chatName(req.Recipient), req))
-				if err == nil {
-					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "code": code,
-						"message": fmt.Sprintf("Sent John the reaction with code %s. Once decision_code.py peek %s exits 0, resend this exact body to /api/react with \"decision_code\":\"%s\".", code, code, code)})
-					return
-				}
-			} else if err == nil {
-				err = gate.approve("/api/react", code, digest)
-			}
-			if err != nil {
-				fmt.Printf("← %s gate refused: %v\n", r.URL.Path, err)
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			if _, _, ok := gate.pass(r, "react", code, req, "",
+				func() string { return reactPreview(port, chatName(req.Recipient), req) },
+				client.IsConnected(), func(status int, code, message string) {
+					if status != http.StatusOK {
+						fmt.Printf("← %s gate refused: %s\n", r.URL.Path, message)
+						w.WriteHeader(status)
+						_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "code": code, "message": message})
+				}); !ok {
 				return
 			}
 		}
