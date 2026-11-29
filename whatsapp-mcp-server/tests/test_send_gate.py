@@ -1,6 +1,8 @@
 """Send tools pass the bridge's send gate through: request_approval posts to
 the /ask twin of the endpoint, and decision_code rides on the real send."""
 
+import os
+
 import whatsapp
 
 
@@ -82,6 +84,8 @@ def test_gated_audio_converts_once_so_the_coded_send_matches_the_ask(monkeypatch
     assert calls[1]["url"].endswith("/send")
     assert calls[0]["json"]["media_path"] == calls[1]["json"]["media_path"]
     assert calls[0]["json"]["media_path"].endswith(".ogg")
+    # Beside the source, so inside whichever media root the source is in.
+    assert os.path.dirname(calls[0]["json"]["media_path"]) == str(tmp_path)
 
 
 def test_tools_forward_the_gate_arguments(monkeypatch):

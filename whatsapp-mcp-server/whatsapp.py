@@ -3,7 +3,6 @@ import json
 import os
 import os.path
 import sqlite3
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -1152,10 +1151,11 @@ def send_audio_message(
 
         if not media_path.endswith(".ogg") and (decision_code or request_approval):
             # The gate hashes the path and bytes, so the ask and the coded send
-            # must carry one file: convert once, to a name keyed by the source.
+            # must carry one file: convert once, to a name keyed by the source,
+            # beside it so it stays inside the bridge's media roots.
             with open(media_path, "rb") as f:
                 key = hashlib.sha256(f.read()).hexdigest()[:16]
-            converted = os.path.join(tempfile.gettempdir(), f"whatsapp-mcp-gate-{key}.ogg")
+            converted = os.path.join(os.path.dirname(media_path), f"whatsapp-mcp-gate-{key}.ogg")
             try:
                 if not os.path.isfile(converted):
                     audio.convert_to_opus_ogg(media_path, converted + ".part.ogg")
