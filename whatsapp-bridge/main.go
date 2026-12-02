@@ -2357,7 +2357,7 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 
 		var beforeSend func() error
 		gateRefused := false
-		if gate != nil && gate.applies(r, req.DecisionCode, req.Recipient, client.Store.LIDs) {
+		if gate != nil && gate.applies(r, req.DecisionCode, req.Recipient, client) {
 			code := req.DecisionCode
 			req.DecisionCode = ""
 			sendPath, burn, cleanup, ok := gate.pass(r, "send", code, req, resolvedMediaPath,
@@ -2565,7 +2565,7 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			senderJID = chatJID
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if gate != nil && gate.applies(r, req.DecisionCode, req.Recipient, client.Store.LIDs) {
+		if gate != nil && gate.applies(r, req.DecisionCode, req.Recipient, client) {
 			code := req.DecisionCode
 			req.DecisionCode = ""
 			_, burn, _, ok := gate.pass(r, "react", code, req, "",

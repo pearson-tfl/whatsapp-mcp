@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -178,6 +180,41 @@ func TestSendGate_ChatSettingCoversBothJIDForms(t *testing.T) {
 	gateChats(t, "99887766554433@lid")
 	if !refused(t, h, "/api/send", draft) {
 		t.Fatal("the phone form of a named LID was not gated")
+	}
+}
+
+// failingLIDStore cannot answer a phone/LID lookup.
+type failingLIDStore struct{ mockLIDStore }
+
+func (failingLIDStore) GetLIDForPN(context.Context, types.JID) (types.JID, error) {
+	return types.EmptyJID, errors.New("lid store down")
+}
+
+func (failingLIDStore) GetPNForLID(context.Context, types.JID) (types.JID, error) {
+	return types.EmptyJID, errors.New("lid store down")
+}
+
+// When the bridge cannot tell whether a recipient is a named chat in its
+// other form (no local phone/LID mapping, and WhatsApp cannot be asked, or a
+// lookup fails), it gates rather than sends unchecked.
+func TestSendGate_UnknownJIDFormIsGated(t *testing.T) {
+	gateEnv(t, "RVAW")
+	h := gateMux(t, nil)
+	byLID := strings.Replace(draft, "15551234567@s.whatsapp.net", "99887766554433@lid", 1)
+
+	gateChats(t, "99887766554433@lid")
+	if !refused(t, h, "/api/send", draft) {
+		t.Fatal("a phone number with no known LID went out unchecked to a chat named by LID")
+	}
+	gateChats(t, "15551234567")
+	if !refused(t, h, "/api/send", byLID) {
+		t.Fatal("a LID with no known phone number went out unchecked to a chat named by phone")
+	}
+
+	failing := newRESTMux(newTestClient(&failingLIDStore{}), newTestMessageStore(t), 8080, gateToken, nil)
+	gateChats(t, "15559876543")
+	if !refused(t, failing, "/api/send", draft) {
+		t.Fatal("a failed LID lookup let a send through unchecked")
 	}
 }
 

@@ -33,10 +33,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
-	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -89,9 +90,9 @@ func gateDigest(kind string, req any, mediaPath string) (string, error) {
 }
 
 // applies reports whether the gate checks this request: an ask, a request
-// that carries a code, or a send to a chat named in chats.txt. An unreadable
-// chats.txt gates everything rather than nothing.
-func (g *sendGate) applies(r *http.Request, code, recipient string, lids store.LIDStore) bool {
+// that carries a code, or a send to a chat named in chats.txt. Whenever it
+// cannot tell (an unreadable chats.txt, a failed phone/LID lookup), it gates.
+func (g *sendGate) applies(r *http.Request, code, recipient string, client *whatsmeow.Client) bool {
 	if strings.HasSuffix(r.URL.Path, "/ask") || strings.TrimSpace(code) != "" {
 		return true
 	}
@@ -102,51 +103,100 @@ func (g *sendGate) applies(r *http.Request, code, recipient string, lids store.L
 	if err != nil {
 		return true
 	}
-	to := map[string]bool{}
-	for _, f := range chatForms(recipient, lids) {
-		to[f] = true
-	}
+	var named []string
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "*" {
 			return true
 		}
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		for _, f := range chatForms(line, lids) {
-			if to[f] {
-				return true
-			}
+		if line != "" && !strings.HasPrefix(line, "#") {
+			named = append(named, line)
 		}
 	}
-	return false
+	if len(named) == 0 {
+		return false
+	}
+	gated, unsure := namedChat(client, recipient, named, false)
+	if unsure {
+		// A person named in one form and addressed in the other, with no
+		// local mapping: ask WhatsApp, as the send itself would
+		// (resolveRecipientJID).
+		gated, _ = namedChat(client, recipient, named, true)
+	}
+	return gated
 }
 
-// chatForms gives a chat's JID and, for a person, the other form WhatsApp may
-// address them by (phone number or LID), so either form in chats.txt matches.
-func chatForms(chat string, lids store.LIDStore) []string {
+// namedChat matches recipient against the named chats. unsure means a phone
+// number and a LID met with no known mapping between them.
+func namedChat(client *whatsmeow.Client, recipient string, named []string, online bool) (gated, unsure bool) {
+	to, err := chatIdentity(client, recipient, online)
+	if err != nil {
+		return true, false
+	}
+	for _, chat := range named {
+		id, err := chatIdentity(client, chat, online)
+		if err != nil {
+			return true, false
+		}
+		for _, f := range id.forms {
+			if slices.Contains(to.forms, f) {
+				return true, false
+			}
+		}
+		if to.lone != "" && id.lone != "" && to.lone != id.lone {
+			unsure = true
+		}
+	}
+	return false, unsure
+}
+
+// identity is a chat in every form the bridge knows; lone is the server of a
+// person's JID whose other form (phone number or LID) is unknown.
+type identity struct {
+	forms []string
+	lone  string
+}
+
+// chatIdentity reads a chats.txt line or a recipient. online also asks
+// WhatsApp for a phone number's LID when the local store has none.
+func chatIdentity(client *whatsmeow.Client, chat string, online bool) (identity, error) {
 	if !strings.Contains(chat, "@") {
 		chat = strings.NewReplacer(" ", "", "+", "", "-", "", "(", "", ")", "").Replace(chat) + "@" + types.DefaultUserServer
 	}
 	jid, err := types.ParseJID(chat)
 	if err != nil {
-		return []string{chat}
+		return identity{forms: []string{chat}}, nil
 	}
 	jid = jid.ToNonAD()
-	forms := []string{jid.String()}
+	id := identity{forms: []string{jid.String()}}
+	ctx := context.Background()
 	var alt types.JID
-	switch {
-	case lids == nil:
-	case jid.Server == types.DefaultUserServer:
-		alt, _ = lids.GetLIDForPN(context.Background(), jid)
-	case jid.Server == types.HiddenUserServer:
-		alt, _ = lids.GetPNForLID(context.Background(), jid)
+	switch jid.Server {
+	case types.DefaultUserServer:
+		alt, err = client.Store.LIDs.GetLIDForPN(ctx, jid)
+		if err == nil && alt.IsEmpty() && online {
+			err = whatsmeow.ErrNotConnected
+			if client.IsConnected() {
+				var info map[types.JID]types.UserInfo
+				if info, err = client.GetUserInfo(ctx, []types.JID{jid}); err == nil {
+					alt = info[jid].LID
+				}
+			}
+		}
+	case types.HiddenUserServer:
+		alt, err = client.Store.LIDs.GetPNForLID(ctx, jid)
+	default:
+		return id, nil
 	}
-	if !alt.IsEmpty() {
-		forms = append(forms, alt.ToNonAD().String())
+	if err != nil {
+		return id, err
 	}
-	return forms
+	if alt.IsEmpty() {
+		id.lone = jid.Server
+	} else {
+		id.forms = append(id.forms, alt.ToNonAD().String())
+	}
+	return id, nil
 }
 
 // run calls decision_code.py and returns its exit code and first stdout line.
