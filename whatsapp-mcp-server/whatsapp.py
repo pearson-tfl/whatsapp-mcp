@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import os.path
@@ -1038,6 +1039,14 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> dict[str, Any] | Non
             conn.close()
 
 
+def _gated(url: str, payload: dict[str, Any], decision_code: str, request_approval: bool) -> str:
+    """Apply the bridge's send gate (whatsapp-bridge/send_gate.go): the code
+    rides in the payload, and an approval request goes to the /ask twin."""
+    if decision_code:
+        payload["decision_code"] = decision_code
+    return url + "/ask" if request_approval else url
+
+
 def send_message(
     recipient: str,
     message: str,
@@ -1045,6 +1054,8 @@ def send_message(
     quoted_sender_jid: str = "",
     quoted_content: str = "",
     mentions: list[str] | None = None,
+    decision_code: str = "",
+    request_approval: bool = False,
 ) -> tuple[bool, str]:
     try:
         # Validate input
@@ -1063,6 +1074,7 @@ def send_message(
         if mentions:
             payload["mentions"] = mentions
 
+        url = _gated(url, payload, decision_code, request_approval)
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
         # Check if the request was successful
@@ -1080,7 +1092,9 @@ def send_message(
         return False, f"Unexpected error: {str(e)}"
 
 
-def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool, str]:
+def send_file(
+    recipient: str, media_path: str, caption: str = "", decision_code: str = "", request_approval: bool = False
+) -> tuple[bool, str]:
     """Send a media file (image, video, document) with an optional caption.
 
     The bridge populates the WA media-message Caption field from `message`, so
@@ -1103,6 +1117,7 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool,
         if caption:
             payload["message"] = caption
 
+        url = _gated(url, payload, decision_code, request_approval)
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
         # Check if the request was successful
@@ -1120,7 +1135,9 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> tuple[bool,
         return False, f"Unexpected error: {str(e)}"
 
 
-def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
+def send_audio_message(
+    recipient: str, media_path: str, decision_code: str = "", request_approval: bool = False
+) -> tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
@@ -1132,6 +1149,21 @@ def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
         if not os.path.isfile(media_path):
             return False, f"Media file not found: {media_path}"
 
+        if not media_path.endswith(".ogg") and (decision_code or request_approval):
+            # The gate hashes the path and bytes, so the ask and the coded send
+            # must carry one file: convert once, to a name keyed by the source,
+            # beside it so it stays inside the bridge's media roots.
+            with open(media_path, "rb") as f:
+                key = hashlib.sha256(f.read()).hexdigest()[:16]
+            converted = os.path.join(os.path.dirname(media_path), f"whatsapp-mcp-gate-{key}.ogg")
+            try:
+                if not os.path.isfile(converted):
+                    audio.convert_to_opus_ogg(media_path, converted + ".part.ogg")
+                    os.replace(converted + ".part.ogg", converted)
+            except Exception as e:
+                return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
+            media_path = converted
+
         if not media_path.endswith(".ogg"):
             try:
                 media_path = audio.convert_to_opus_ogg_temp(media_path)
@@ -1141,6 +1173,7 @@ def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
         url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {"recipient": recipient, "media_path": media_path}
 
+        url = _gated(url, payload, decision_code, request_approval)
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
         # Check if the request was successful
@@ -1164,6 +1197,8 @@ def send_reaction(
     emoji: str,
     from_me: bool = False,
     sender_jid: str = "",
+    decision_code: str = "",
+    request_approval: bool = False,
 ) -> tuple[bool, str]:
     """Send (or remove) a reaction to a WhatsApp message.
 
@@ -1193,12 +1228,13 @@ def send_reaction(
             "sender_jid": sender_jid,
         }
 
+        url = _gated(url, payload, decision_code, request_approval)
         response = requests.post(url, json=payload, headers=_bridge_headers())
 
         if response.status_code == 200:
             result = response.json()
             if result.get("ok"):
-                return True, "Reaction sent"
+                return True, result.get("message", "Reaction sent")
             return False, result.get("error", "Unknown error")
         else:
             return False, f"Error: HTTP {response.status_code} - {response.text}"

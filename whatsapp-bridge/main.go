@@ -1079,6 +1079,9 @@ type SendMessageRequest struct {
 	// text must contain a matching "@<number>" token for each entry, or the
 	// mention won't render on recipients' devices.
 	Mentions []string `json:"mentions,omitempty"`
+	// DecisionCode is John's approval for this exact request when the send
+	// gate is on (send_gate.go); it is not part of what is hashed or sent.
+	DecisionCode string `json:"decision_code,omitempty"`
 }
 
 // MarkReadRequest is the request body for the /api/mark-read endpoint.
@@ -1096,6 +1099,8 @@ type ReactRequest struct {
 	FromMe    bool    `json:"from_me"`    // whether the reacted-to message was sent by us
 	SenderJID string  `json:"sender_jid"` // full JID of the reacted-to message's sender
 	Emoji     *string `json:"emoji"`      // reaction emoji; empty string removes the reaction
+	// DecisionCode: as SendMessageRequest.DecisionCode.
+	DecisionCode string `json:"decision_code,omitempty"`
 }
 
 // classifyMediaPath maps a file extension to (whatsmeow upload type, MIME
@@ -1335,7 +1340,9 @@ func resolveMentionJIDs(client *whatsmeow.Client, mentions []string) []string {
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, quotedMsgID string, quotedSenderJID string, quotedContent string, mentions []string) (bool, string) {
+// beforeSend, when not nil, runs last before the WhatsApp send (the send
+// gate's burn); an error stops the send and is returned as its status.
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, quotedMsgID string, quotedSenderJID string, quotedContent string, mentions []string, beforeSend func() error) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -1499,6 +1506,12 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	}
 	if err == nil {
 		applyChatEphemeralSettings(msg, settings)
+	}
+
+	if beforeSend != nil {
+		if err := beforeSend(); err != nil {
+			return false, err.Error()
+		}
 	}
 
 	// Send message
@@ -2270,6 +2283,12 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 		return withAuth(token, allowedHosts, h)
 	}
 	mux := http.NewServeMux()
+	gate := loadSendGate()
+	chatName := func(jid string) string {
+		var name string
+		_ = messageStore.db.QueryRow("SELECT COALESCE(name,'') FROM chats WHERE jid = ?", jid).Scan(&name)
+		return name
+	}
 
 	// On-demand history sync endpoint (see history_ondemand.go)
 	registerHistoryEndpoint(mux, auth, client, messageStore)
@@ -2289,8 +2308,9 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 		_ = json.NewEncoder(w).Encode(status)
 	}))
 
-	// Handler for sending messages
-	mux.HandleFunc("/api/send", auth(func(w http.ResponseWriter, r *http.Request) {
+	// Handler for sending messages; with the send gate installed it also
+	// serves /api/send/ask, which asks John for a code for the same body.
+	sendHandler := auth(func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -2335,19 +2355,50 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			resolvedMediaPath = canonical
 		}
 
+		var beforeSend func() error
+		gateRefused := false
+		if gate != nil && gate.applies(r, req.DecisionCode, req.Recipient, client) {
+			code := req.DecisionCode
+			req.DecisionCode = ""
+			sendPath, burn, cleanup, ok := gate.pass(r, "send", code, req, resolvedMediaPath,
+				func() string { return sendPreview(port, chatName(req.Recipient), req, resolvedMediaPath) },
+				client.IsConnected(), func(status int, code, message string) {
+					if status != http.StatusOK {
+						fmt.Printf("← %s gate refused: %s\n", r.URL.Path, message)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(status)
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": status == http.StatusOK, "code": code, "message": message})
+				})
+			if !ok {
+				return
+			}
+			defer cleanup()
+			resolvedMediaPath = sendPath
+			beforeSend = func() error {
+				if err := burn(); err != nil {
+					gateRefused = true
+					return err
+				}
+				return nil
+			}
+		}
+
 		// Avoid logging req.Message verbatim — it's user content and may
 		// contain secrets the user pasted into a chat.
 		fmt.Printf("→ /api/send recipient=%q message_len=%d has_media=%v\n",
 			req.Recipient, len(req.Message), resolvedMediaPath != "")
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, resolvedMediaPath, req.QuotedMessageID, req.QuotedSenderJID, req.QuotedContent, req.Mentions)
+		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, resolvedMediaPath, req.QuotedMessageID, req.QuotedSenderJID, req.QuotedContent, req.Mentions, beforeSend)
 		fmt.Printf("← /api/send success=%v status=%q\n", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
 		// Set appropriate status code
-		if !success {
+		if gateRefused {
+			w.WriteHeader(http.StatusForbidden)
+		} else if !success {
 			w.WriteHeader(http.StatusInternalServerError)
 		}
 
@@ -2356,7 +2407,11 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			Success: success,
 			Message: message,
 		})
-	}))
+	})
+	mux.HandleFunc("/api/send", sendHandler)
+	if gate != nil {
+		mux.HandleFunc("/api/send/ask", sendHandler)
+	}
 
 	// Handler for explicitly sending read receipts for selected messages.
 	mux.HandleFunc("/api/mark-read", auth(func(w http.ResponseWriter, r *http.Request) {
@@ -2468,8 +2523,9 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 		_ = json.NewEncoder(w).Encode(SendMessageResponse{Success: true, Message: "Messages marked as read"})
 	}))
 
-	// Handler for sending (or removing) emoji reactions
-	mux.HandleFunc("/api/react", auth(func(w http.ResponseWriter, r *http.Request) {
+	// Handler for sending (or removing) emoji reactions; /api/react/ask as
+	// /api/send/ask.
+	reactHandler := auth(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -2508,15 +2564,42 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			}
 			senderJID = chatJID
 		}
-		msg := client.BuildReaction(chatJID, senderJID, req.MessageID, *req.Emoji)
 		w.Header().Set("Content-Type", "application/json")
+		if gate != nil && gate.applies(r, req.DecisionCode, req.Recipient, client) {
+			code := req.DecisionCode
+			req.DecisionCode = ""
+			_, burn, _, ok := gate.pass(r, "react", code, req, "",
+				func() string { return reactPreview(port, chatName(req.Recipient), req) },
+				client.IsConnected(), func(status int, code, message string) {
+					if status != http.StatusOK {
+						fmt.Printf("← %s gate refused: %s\n", r.URL.Path, message)
+						w.WriteHeader(status)
+						_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "code": code, "message": message})
+				})
+			if !ok {
+				return
+			}
+			if err := burn(); err != nil {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				return
+			}
+		}
+		msg := client.BuildReaction(chatJID, senderJID, req.MessageID, *req.Emoji)
 		if _, err := client.SendMessage(context.Background(), chatJID, msg); err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
-	}))
+	})
+	mux.HandleFunc("/api/react", reactHandler)
+	if gate != nil {
+		mux.HandleFunc("/api/react/ask", reactHandler)
+	}
 
 	// Handler for downloading media
 	mux.HandleFunc("/api/download", auth(func(w http.ResponseWriter, r *http.Request) {

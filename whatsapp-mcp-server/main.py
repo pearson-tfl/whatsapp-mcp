@@ -322,6 +322,8 @@ def send_message(
     quoted_sender_jid: str = "",
     quoted_content: str = "",
     mentions: list[str] | None = None,
+    decision_code: str = "",
+    request_approval: bool = False,
 ) -> dict[str, Any]:
     """Send a WhatsApp message to a person or group. For group chats use the JID.
 
@@ -339,6 +341,10 @@ def send_message(
                   ["420601234567"]) or JIDs. For each entry the message text must contain
                   a matching "@<number>" token (e.g. "hi @420601234567"), otherwise the
                   mention won't render on recipients' devices. Only meaningful in groups.
+        decision_code: John's code approving this exact send. Needed only for a chat he has
+                       put under the send gate; resend the same arguments with it.
+        request_approval: Send John this exact draft with a decision code instead of sending
+                          it (bridge with the send gate installed); the reply names the code.
 
     Returns:
         A dictionary containing success status and a status message
@@ -349,7 +355,14 @@ def send_message(
 
     # Call the whatsapp_send_message function with the unified recipient parameter
     success, status_message = whatsapp_send_message(
-        recipient, message, quoted_message_id, quoted_sender_jid, quoted_content, mentions
+        recipient,
+        message,
+        quoted_message_id,
+        quoted_sender_jid,
+        quoted_content,
+        mentions,
+        decision_code,
+        request_approval,
     )
     return {"success": success, "message": status_message}
 
@@ -361,6 +374,8 @@ def send_reaction(
     emoji: str,
     from_me: bool = False,
     sender_jid: str = "",
+    decision_code: str = "",
+    request_approval: bool = False,
 ) -> dict[str, Any]:
     """Send (or remove) a reaction to a WhatsApp message.
 
@@ -372,11 +387,17 @@ def send_reaction(
         from_me: Whether the original message was sent by the current user (default False)
         sender_jid: JID of the original message sender — required for group messages when
                     from_me is False so the bridge can build the correct WhatsApp key
+        decision_code: John's code approving this exact send. Needed only for a chat he has
+                       put under the send gate; resend the same arguments with it.
+        request_approval: Send John this exact draft with a decision code instead of sending
+                          it (bridge with the send gate installed); the reply names the code.
 
     Returns:
         A dictionary containing success status and a status message
     """
-    success, status_message = whatsapp_send_reaction(recipient, message_id, emoji, from_me, sender_jid)
+    success, status_message = whatsapp_send_reaction(
+        recipient, message_id, emoji, from_me, sender_jid, decision_code, request_approval
+    )
     return {"success": success, "message": status_message}
 
 
@@ -406,7 +427,9 @@ def mark_messages_read(
 
 
 @mcp.tool()
-def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, Any]:
+def send_file(
+    recipient: str, media_path: str, caption: str = "", decision_code: str = "", request_approval: bool = False
+) -> dict[str, Any]:
     """Send a file (image, video, document) via WhatsApp, optionally with a caption.
 
     When `caption` is provided, the file and text arrive as a single
@@ -419,29 +442,39 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, A
         media_path: Absolute path to the media file (image, video, document)
         caption: Optional text rendered with the file as a caption. Omit for a
                  bare attachment.
+        decision_code: John's code approving this exact send. Needed only for a chat he has
+                       put under the send gate; resend the same arguments with it.
+        request_approval: Send John this exact draft with a decision code instead of sending
+                          it (bridge with the send gate installed); the reply names the code.
 
     Returns:
         A dictionary containing success status and a status message
     """
 
     # Call the whatsapp_send_file function
-    success, status_message = whatsapp_send_file(recipient, media_path, caption)
+    success, status_message = whatsapp_send_file(recipient, media_path, caption, decision_code, request_approval)
     return {"success": success, "message": status_message}
 
 
 @mcp.tool()
-def send_audio_message(recipient: str, media_path: str) -> dict[str, Any]:
+def send_audio_message(
+    recipient: str, media_path: str, decision_code: str = "", request_approval: bool = False
+) -> dict[str, Any]:
     """Send any audio file as a WhatsApp audio message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
 
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
         media_path: The absolute path to the audio file to send (will be converted to Opus .ogg if it's not a .ogg file)
+        decision_code: John's code approving this exact send. Needed only for a chat he has
+                       put under the send gate; resend the same arguments with it.
+        request_approval: Send John this exact draft with a decision code instead of sending
+                          it (bridge with the send gate installed); the reply names the code.
 
     Returns:
         A dictionary containing success status and a status message
     """
-    success, status_message = whatsapp_audio_voice_message(recipient, media_path)
+    success, status_message = whatsapp_audio_voice_message(recipient, media_path, decision_code, request_approval)
     return {"success": success, "message": status_message}
 
 
