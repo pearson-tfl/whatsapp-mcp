@@ -575,25 +575,35 @@ def list_chats(
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
 
-        # Build base query
-        query_parts = [
-            """
-            SELECT
-                chats.jid,
-                chats.name,
-                chats.last_message_time,
-                messages.content as last_message,
-                messages.sender as last_sender,
-                messages.is_from_me as last_is_from_me
-            FROM chats
-        """
-        ]
-
+        # Build base query — only SELECT message columns when we actually JOIN
+        # the messages table. Otherwise the query references columns from a
+        # table that isn't in the FROM clause and the whole call silently
+        # returns [] via the sqlite3.Error handler below.
         if include_last_message:
-            query_parts.append("""
+            query_parts = [
+                """
+                SELECT
+                    chats.jid,
+                    chats.name,
+                    chats.last_message_time,
+                    messages.content as last_message,
+                    messages.sender as last_sender,
+                    messages.is_from_me as last_is_from_me
+                FROM chats
                 LEFT JOIN messages ON chats.jid = messages.chat_jid
-                AND chats.last_message_time = messages.timestamp
-            """)
+                    AND chats.last_message_time = messages.timestamp
+            """
+            ]
+        else:
+            query_parts = [
+                """
+                SELECT
+                    chats.jid,
+                    chats.name,
+                    chats.last_message_time
+                FROM chats
+            """
+            ]
 
         where_clauses = []
         params = []
@@ -626,9 +636,9 @@ def list_chats(
                 jid=chat_data[0],
                 name=chat_data[1],
                 last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
-                last_message=chat_data[3],
-                last_sender=chat_data[4],
-                last_is_from_me=chat_data[5],
+                last_message=chat_data[3] if include_last_message else None,
+                last_sender=chat_data[4] if include_last_message else None,
+                last_is_from_me=chat_data[5] if include_last_message else None,
             )
             result.append(chat_to_dict(chat))
 
