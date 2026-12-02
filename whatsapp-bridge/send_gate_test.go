@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.mau.fi/whatsmeow/types"
 )
 
 const gateToken = "supersecrettoken1234567890abcdef"
@@ -77,8 +79,21 @@ func withCode(body, code string) string {
 	return strings.TrimSuffix(body, "}") + `,"decision_code":"` + code + `"}`
 }
 
+// gateChats writes the setting naming the chats whose sends need a code.
+func gateChats(t *testing.T, lines ...string) {
+	t.Helper()
+	dir := filepath.Join("store", "send-gate")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "chats.txt"), []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSendGate_SendWithoutCodeIsRefused(t *testing.T) {
 	gateEnv(t, "RVAW")
+	gateChats(t, "15551234567")
 	status, body := gatePost(t, gateMux(t, nil), "/api/send", draft)
 	if status != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403; body %s", status, body)
@@ -93,6 +108,85 @@ func TestSendGate_OffWhenUnconfigured(t *testing.T) {
 	status, body := gatePost(t, gateMux(t, nil), "/api/send", draft)
 	if status == http.StatusForbidden {
 		t.Fatalf("an ungated bridge refused a send: %s", body)
+	}
+}
+
+const react = `{"recipient":"15551234567@s.whatsapp.net","message_id":"3AABCDEF01234567","emoji":"👍"}`
+
+// refused reports whether the gate stopped the request for want of a code.
+func refused(t *testing.T, h http.Handler, path, body string) bool {
+	t.Helper()
+	status, reply := gatePost(t, h, path, body)
+	if status == http.StatusForbidden && !strings.Contains(reply, "decision code") {
+		t.Fatalf("%s refused for another reason: %s", path, reply)
+	}
+	return status == http.StatusForbidden
+}
+
+// With the gate installed but no chat named, the bridge sends as before:
+// no code, no call to decision_code.py.
+func TestSendGate_DefaultRouteSendsWithoutACode(t *testing.T) {
+	dir := gateEnv(t, "RVAW")
+	h := gateMux(t, nil)
+	if refused(t, h, "/api/send", draft) || refused(t, h, "/api/react", react) {
+		t.Fatal("the default route refused an uncoded request")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "calls.txt")); err == nil {
+		t.Fatal("the default route ran decision_code.py")
+	}
+}
+
+// John turns the check on per chat in store/send-gate/chats.txt, or for
+// every chat with "*", and off again by removing the line.
+func TestSendGate_ChatSettingTurnsTheCheckOnAndOff(t *testing.T) {
+	gateEnv(t, "RVAW")
+	h := gateMux(t, nil)
+	other := strings.Replace(draft, "15551234567", "15559876543", 1)
+
+	gateChats(t, "# clients John named", "+1 555 123 4567")
+	if !refused(t, h, "/api/send", draft) || !refused(t, h, "/api/react", react) {
+		t.Fatal("a named chat took an uncoded request")
+	}
+	if refused(t, h, "/api/send", other) {
+		t.Fatal("a chat John did not name needed a code")
+	}
+
+	gateChats(t, "*")
+	if !refused(t, h, "/api/send", other) {
+		t.Fatal(`"*" did not turn the check on for every chat`)
+	}
+
+	gateChats(t, "# 15551234567 off again")
+	if refused(t, h, "/api/send", draft) || refused(t, h, "/api/react", react) {
+		t.Fatal("removing the chat did not turn the check off")
+	}
+}
+
+// A chat named by phone number is also gated when addressed by its LID,
+// and the other way round.
+func TestSendGate_ChatSettingCoversBothJIDForms(t *testing.T) {
+	gateEnv(t, "RVAW")
+	pn := types.JID{User: "15551234567", Server: types.DefaultUserServer}
+	lid := types.JID{User: "99887766554433", Server: types.HiddenUserServer}
+	lids := &mockLIDStore{lidByPN: map[types.JID]types.JID{pn: lid}, pnByLID: map[types.JID]types.JID{lid: pn}}
+	h := newRESTMux(newTestClient(lids), newTestMessageStore(t), 8080, gateToken, nil)
+
+	gateChats(t, "15551234567")
+	if !refused(t, h, "/api/send", strings.Replace(draft, "15551234567@s.whatsapp.net", "99887766554433@lid", 1)) {
+		t.Fatal("the LID form of a named phone number was not gated")
+	}
+	gateChats(t, "99887766554433@lid")
+	if !refused(t, h, "/api/send", draft) {
+		t.Fatal("the phone form of a named LID was not gated")
+	}
+}
+
+// A caller that opts in by carrying a code is held to it, named chat or not.
+func TestSendGate_CodeOnAnUnnamedChatIsStillChecked(t *testing.T) {
+	gateEnv(t, "RVAW")
+	status, body := gatePost(t, gateMux(t, nil), "/api/send", withCode(draft, "RVAW"))
+	if status != http.StatusForbidden || !strings.Contains(body, "no draft was asked") {
+		t.Fatalf("unasked code: status %d body %s", status, body)
 	}
 }
 
@@ -265,7 +359,7 @@ func TestSendGate_ChangedBytesNeedANewCode(t *testing.T) {
 func TestSendGate_ReactionNeedsACode(t *testing.T) {
 	dir := gateEnv(t, "RVAW")
 	h := gateMux(t, nil)
-	react := `{"recipient":"15551234567@s.whatsapp.net","message_id":"3AABCDEF01234567","emoji":"👍"}`
+	gateChats(t, "15551234567")
 	if status, body := gatePost(t, h, "/api/react", react); status != http.StatusForbidden || !strings.Contains(body, "/api/react/ask") {
 		t.Fatalf("uncoded reaction: status %d body %s", status, body)
 	}

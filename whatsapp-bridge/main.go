@@ -2308,8 +2308,8 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 		_ = json.NewEncoder(w).Encode(status)
 	}))
 
-	// Handler for sending messages; with the send gate on it also serves
-	// /api/send/ask, which asks John for a code for the same body.
+	// Handler for sending messages; with the send gate installed it also
+	// serves /api/send/ask, which asks John for a code for the same body.
 	sendHandler := auth(func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
@@ -2357,7 +2357,7 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 
 		var beforeSend func() error
 		gateRefused := false
-		if gate != nil {
+		if gate != nil && gate.applies(r, req.DecisionCode, req.Recipient, client.Store.LIDs) {
 			code := req.DecisionCode
 			req.DecisionCode = ""
 			sendPath, burn, cleanup, ok := gate.pass(r, "send", code, req, resolvedMediaPath,
@@ -2565,7 +2565,7 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			senderJID = chatJID
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if gate != nil {
+		if gate != nil && gate.applies(r, req.DecisionCode, req.Recipient, client.Store.LIDs) {
 			code := req.DecisionCode
 			req.DecisionCode = ""
 			_, burn, _, ok := gate.pass(r, "react", code, req, "",

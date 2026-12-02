@@ -341,10 +341,10 @@ def send_message(
                   ["420601234567"]) or JIDs. For each entry the message text must contain
                   a matching "@<number>" token (e.g. "hi @420601234567"), otherwise the
                   mention won't render on recipients' devices. Only meaningful in groups.
-        decision_code: John's code approving this exact send, required by a bridge with
-                       the send gate on (his personal number). Resend the same arguments.
-        request_approval: On a gated bridge, send John this exact draft with a decision code
-                          instead of sending it; the reply names the code.
+        decision_code: John's code approving this exact send. Needed only for a chat he has
+                       put under the send gate; resend the same arguments with it.
+        request_approval: Send John this exact draft with a decision code instead of sending
+                          it (bridge with the send gate installed); the reply names the code.
 
     Returns:
         A dictionary containing success status and a status message
@@ -387,10 +387,10 @@ def send_reaction(
         from_me: Whether the original message was sent by the current user (default False)
         sender_jid: JID of the original message sender — required for group messages when
                     from_me is False so the bridge can build the correct WhatsApp key
-        decision_code: John's code approving this exact send, required by a bridge with
-                       the send gate on (his personal number). Resend the same arguments.
-        request_approval: On a gated bridge, send John this exact draft with a decision code
-                          instead of sending it; the reply names the code.
+        decision_code: John's code approving this exact send. Needed only for a chat he has
+                       put under the send gate; resend the same arguments with it.
+        request_approval: Send John this exact draft with a decision code instead of sending
+                          it (bridge with the send gate installed); the reply names the code.
 
     Returns:
         A dictionary containing success status and a status message
@@ -442,10 +442,10 @@ def send_file(
         media_path: Absolute path to the media file (image, video, document)
         caption: Optional text rendered with the file as a caption. Omit for a
                  bare attachment.
-        decision_code: John's code approving this exact send, required by a bridge with
-                       the send gate on (his personal number). Resend the same arguments.
-        request_approval: On a gated bridge, send John this exact draft with a decision code
-                          instead of sending it; the reply names the code.
+        decision_code: John's code approving this exact send. Needed only for a chat he has
+                       put under the send gate; resend the same arguments with it.
+        request_approval: Send John this exact draft with a decision code instead of sending
+                          it (bridge with the send gate installed); the reply names the code.
 
     Returns:
         A dictionary containing success status and a status message
@@ -466,10 +466,10 @@ def send_audio_message(
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
         media_path: The absolute path to the audio file to send (will be converted to Opus .ogg if it's not a .ogg file)
-        decision_code: John's code approving this exact send, required by a bridge with
-                       the send gate on (his personal number). Resend the same arguments.
-        request_approval: On a gated bridge, send John this exact draft with a decision code
-                          instead of sending it; the reply names the code.
+        decision_code: John's code approving this exact send. Needed only for a chat he has
+                       put under the send gate; resend the same arguments with it.
+        request_approval: Send John this exact draft with a decision code instead of sending
+                          it (bridge with the send gate installed); the reply names the code.
 
     Returns:
         A dictionary containing success status and a status message

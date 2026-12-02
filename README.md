@@ -394,7 +394,7 @@ Copy `.env.example` to `.env` and configure as needed:
 | `WHATSAPP_API_URL`     | `http://localhost:8080/api`              | Go bridge REST API URL                       |
 | `WHATSAPP_BRIDGE_TOKEN` | generated next to `WHATSMEOW_DB_PATH` as `.bridge-token` | Bearer token for bridge REST calls; also signed onto outbound webhook POSTs |
 | `WHATSAPP_MEDIA_ROOTS` | `~/.local/share/whatsapp-mcp/outbox`     | Path-list of directories allowed for outbound media files |
-| `WHATSAPP_SEND_GATE`   | unset (no gate)                          | Path to a `decision_code.py`; every send then needs the owner's decision code for its exact bytes (see "Send gate" below) |
+| `WHATSAPP_SEND_GATE`   | unset (no gate)                          | Path to a `decision_code.py`; sends to the chats named in `store/send-gate/chats.txt` then need the owner's decision code for their exact bytes (see "Send gate" below) |
 | `WHATSAPP_DEVICE_NAME` | `whatsmeow` (whatsmeow default)          | Label shown for this connection under WhatsApp > Linked Devices. Set to a recognisable name. Applies at pair time only (re-pair to change) |
 | `WHATSAPP_MCP_TRANSPORT` | `stdio`                                | MCP transport to serve clients: `stdio`, `http`, or `sse` |
 | `WHATSAPP_MCP_HOST`    | `127.0.0.1`                              | Bind address for the `http`/`sse` transports |
@@ -463,12 +463,22 @@ outbox is `~/.local/share/whatsapp-mcp/outbox`, created on bridge startup. Move
 files there before calling `send_file` or `send_audio_message`, or set
 `WHATSAPP_MEDIA_ROOTS` to a colon-separated list of absolute directories.
 
-### Send gate (owner's decision code per message)
+### Send gate (owner's decision code per message, opt-in)
 
-With `WHATSAPP_SEND_GATE` set to a `decision_code.py` (an `ask`/`check`
-helper that messages the account owner a code and reads their yes), the
-bridge sends nothing on `/api/send` or `/api/react` without a
-`decision_code`:
+The send gate is off by default. Setting `WHATSAPP_SEND_GATE` to a
+`decision_code.py` (an `ask`/`check` helper that messages the account owner a
+code and reads their yes) installs it, but still gates nothing. The check
+turns on only for:
+
+- **Chats the owner names**, one per line in `store/send-gate/chats.txt`
+  (phone number or JID; a phone number also covers its LID form; `#` starts
+  a comment). The line `*` gates every chat. Delete a line to turn the check
+  off again. The bridge reads the file on every send, so no restart is
+  needed.
+- **A request that opts in**, by asking for a code or by carrying one. A
+  request carrying a code is checked even for a chat not on the list.
+
+A gated `/api/send` or `/api/react` sends nothing without a `decision_code`:
 
 1. POST the exact body to `/api/send/ask` (or `/api/react/ask`). The bridge
    sends the owner a preview of that request through `decision_code.py ask`
@@ -483,8 +493,8 @@ bridge sends nothing on `/api/send` or `/api/react` without a
 
 Refusals return 403 with the reason. The preview names an attachment but
 does not show it. The bridge runs the helper with `python3` from its `PATH`
-and keeps its records in `store/send-gate/`. Unset, the bridge sends as
-before.
+and keeps its records in `store/send-gate/`. A `chats.txt` the bridge cannot
+read gates every chat.
 
 ### Run automatically on macOS
 

@@ -1,18 +1,20 @@
 package main
 
-// Send gate: every outbound send waits for the account owner's decision
-// code for that exact message.
+// Send gate: an opt-in check that a send carries the account owner's
+// decision code for that exact message. Off by default.
 //
-// When WHATSAPP_SEND_GATE names a decision_code.py (Agent-Harness-Reconfig
+// WHATSAPP_SEND_GATE names a decision_code.py (Agent-Harness-Reconfig
 // ops/pm-notify/decision_code.py, whose README section "Decision codes" holds
-// the approval rule), /api/send and /api/react send nothing without a
-// decision_code. The code comes from /api/send/ask or /api/react/ask: the
-// bridge writes the owner a preview of the exact request, sends it through
-// `decision_code.py ask -`, and records a sha256 of the request (recipient,
-// text, reply target, mentions, and the attachment's bytes) under the code.
-// A send carrying the code must hash to the same value, so any change needs a
-// new code; then `decision_code.py check` runs once, right before the send,
-// and burns the code. Unset, the bridge sends as before.
+// the approval rule). That alone gates nothing: the check turns on for a chat
+// named in store/send-gate/chats.txt ("*" names every chat), and for any
+// request that opts in by asking or by carrying a decision_code. A gated
+// /api/send or /api/react sends nothing without a code from /api/send/ask or
+// /api/react/ask: the bridge writes the owner a preview of the exact request,
+// sends it through `decision_code.py ask -`, and records a sha256 of the
+// request (recipient, text, reply target, mentions, and the attachment's
+// bytes) under the code. A send carrying the code must hash to the same
+// value, so any change needs a new code; then `decision_code.py check` runs
+// once, right before the send, and burns the code.
 //
 // Like the bridge token, this stops an agent's mistakes, not a hostile
 // process running as the same user.
@@ -33,6 +35,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
 )
 
 type sendGate struct {
@@ -81,6 +86,67 @@ func gateDigest(kind string, req any, mediaPath string) (string, error) {
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// applies reports whether the gate checks this request: an ask, a request
+// that carries a code, or a send to a chat named in chats.txt. An unreadable
+// chats.txt gates everything rather than nothing.
+func (g *sendGate) applies(r *http.Request, code, recipient string, lids store.LIDStore) bool {
+	if strings.HasSuffix(r.URL.Path, "/ask") || strings.TrimSpace(code) != "" {
+		return true
+	}
+	raw, err := os.ReadFile(filepath.Join(g.dir, "chats.txt"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	to := map[string]bool{}
+	for _, f := range chatForms(recipient, lids) {
+		to[f] = true
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "*" {
+			return true
+		}
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		for _, f := range chatForms(line, lids) {
+			if to[f] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// chatForms gives a chat's JID and, for a person, the other form WhatsApp may
+// address them by (phone number or LID), so either form in chats.txt matches.
+func chatForms(chat string, lids store.LIDStore) []string {
+	if !strings.Contains(chat, "@") {
+		chat = strings.NewReplacer(" ", "", "+", "", "-", "", "(", "", ")", "").Replace(chat) + "@" + types.DefaultUserServer
+	}
+	jid, err := types.ParseJID(chat)
+	if err != nil {
+		return []string{chat}
+	}
+	jid = jid.ToNonAD()
+	forms := []string{jid.String()}
+	var alt types.JID
+	switch {
+	case lids == nil:
+	case jid.Server == types.DefaultUserServer:
+		alt, _ = lids.GetLIDForPN(context.Background(), jid)
+	case jid.Server == types.HiddenUserServer:
+		alt, _ = lids.GetPNForLID(context.Background(), jid)
+	}
+	if !alt.IsEmpty() {
+		forms = append(forms, alt.ToNonAD().String())
+	}
+	return forms
 }
 
 // run calls decision_code.py and returns its exit code and first stdout line.
