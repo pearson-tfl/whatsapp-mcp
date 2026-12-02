@@ -473,7 +473,9 @@ turns on only for:
 - **Chats the owner names**, one per line in `store/send-gate/chats.txt`
   (phone number or JID; a phone number also covers its LID form; `#` starts
   a comment). When the bridge cannot tell whether a recipient is a named
-  chat in its other form, it gates the send. The line `*` gates every chat. Delete a line to turn the check
+  chat in its other form, it gates the send. So name a person by phone
+  number: a chat named only by LID also gates sends to any number the
+  bridge cannot map to a LID. The line `*` gates every chat. Delete a line to turn the check
   off again. The bridge reads the file on every send, so no restart is
   needed.
 - **A request that opts in**, by asking for a code or by carrying one. A

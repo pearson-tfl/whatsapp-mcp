@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -216,6 +217,30 @@ func TestSendGate_UnknownJIDFormIsGated(t *testing.T) {
 	if !refused(t, failing, "/api/send", draft) {
 		t.Fatal("a failed LID lookup let a send through unchecked")
 	}
+}
+
+// When WhatsApp is asked, its answer decides: the named LID gates, another
+// person's LID does not, and no LID at all still leaves the bridge unsure,
+// so it gates.
+func TestSendGate_WhatsAppAnswerDecidesAnUnmappedNumber(t *testing.T) {
+	gateEnv(t, "RVAW")
+	h := gateMux(t, nil)
+	gateChats(t, "99887766554433@lid")
+	for _, c := range []struct {
+		answer string
+		gated  bool
+	}{{"99887766554433", true}, {"11112222333344", false}, {"", true}} {
+		askWhatsAppForLID = func(*whatsmeow.Client, types.JID) (types.JID, error) {
+			if c.answer == "" {
+				return types.EmptyJID, nil
+			}
+			return types.JID{User: c.answer, Server: types.HiddenUserServer}, nil
+		}
+		if got := refused(t, h, "/api/send", draft); got != c.gated {
+			t.Errorf("WhatsApp answers LID %q: gated %v, want %v", c.answer, got, c.gated)
+		}
+	}
+	askWhatsAppForLID = askWhatsApp
 }
 
 // A caller that opts in by carrying a code is held to it, named chat or not.

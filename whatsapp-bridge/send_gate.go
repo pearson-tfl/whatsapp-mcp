@@ -121,13 +121,14 @@ func (g *sendGate) applies(r *http.Request, code, recipient string, client *what
 		// A person named in one form and addressed in the other, with no
 		// local mapping: ask WhatsApp, as the send itself would
 		// (resolveRecipientJID).
-		gated, _ = namedChat(client, recipient, named, true)
+		gated, unsure = namedChat(client, recipient, named, true)
 	}
-	return gated
+	return gated || unsure
 }
 
 // namedChat matches recipient against the named chats. unsure means a phone
-// number and a LID met with no known mapping between them.
+// number and a LID met with no known mapping between them; applies gates
+// when it stays unsure after asking WhatsApp.
 func namedChat(client *whatsmeow.Client, recipient string, named []string, online bool) (gated, unsure bool) {
 	to, err := chatIdentity(client, recipient, online)
 	if err != nil {
@@ -175,13 +176,7 @@ func chatIdentity(client *whatsmeow.Client, chat string, online bool) (identity,
 	case types.DefaultUserServer:
 		alt, err = client.Store.LIDs.GetLIDForPN(ctx, jid)
 		if err == nil && alt.IsEmpty() && online {
-			err = whatsmeow.ErrNotConnected
-			if client.IsConnected() {
-				var info map[types.JID]types.UserInfo
-				if info, err = client.GetUserInfo(ctx, []types.JID{jid}); err == nil {
-					alt = info[jid].LID
-				}
-			}
+			alt, err = askWhatsAppForLID(client, jid)
 		}
 	case types.HiddenUserServer:
 		alt, err = client.Store.LIDs.GetPNForLID(ctx, jid)
@@ -197,6 +192,18 @@ func chatIdentity(client *whatsmeow.Client, chat string, online bool) (identity,
 		id.forms = append(id.forms, alt.ToNonAD().String())
 	}
 	return id, nil
+}
+
+// askWhatsAppForLID asks WhatsApp for a phone number's LID, as
+// resolveRecipientJID does; tests replace it.
+var askWhatsAppForLID = askWhatsApp
+
+func askWhatsApp(client *whatsmeow.Client, jid types.JID) (types.JID, error) {
+	if !client.IsConnected() {
+		return types.EmptyJID, whatsmeow.ErrNotConnected
+	}
+	info, err := client.GetUserInfo(context.Background(), []types.JID{jid})
+	return info[jid].LID, err
 }
 
 // run calls decision_code.py and returns its exit code and first stdout line.
