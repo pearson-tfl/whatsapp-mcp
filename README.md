@@ -164,11 +164,13 @@ Resolve a WhatsApp contact name from a phone number, LID, or full JID.
 
 #### `list_messages`
 
-Get messages with filters, date ranges, and sorting.
+Get messages from **one chat**, with optional content filter, date ranges, and sorting.
+`chat_jid` is required. A content `query` without a chat JID is refused and returns no message bodies.
 
 **Parameters:**
 
-- `chat_jid` (optional): Filter by specific chat JID
+- `chat_jid` (required): Chat JID to read
+- `query` (optional): Search term applied only within that chat
 - `limit` (optional): Number of messages (default 50, max 500)
 - `before_date` (optional): Messages before this date (YYYY-MM-DD)
 - `after_date` (optional): Messages after this date (YYYY-MM-DD)
@@ -176,9 +178,16 @@ Get messages with filters, date ranges, and sorting.
 
 **Natural Language Examples:**
 
-- "Show me the last 100 messages from today"
-- "Get messages from the family group chat"
-- "Find messages from last week"
+- "Get the last 50 messages in this group chat"
+- "Search this chat for messages about the meeting"
+
+#### `whatsapp-read-chat` (CLI helper)
+
+Per-chat read that reuses the server's `list_messages` query. Required `--chat-jid`, optional `--query`, hard caps of 50 rows and 32768 stdout JSON bytes (including the trailing newline). No store-dump mode.
+
+```bash
+uv run whatsapp-read-chat --chat-jid '12025551234@s.whatsapp.net' --query 'meeting'
+```
 
 #### `send_message`
 
@@ -301,8 +310,8 @@ All chat tools (`list_chats`, `get_chat`, `get_direct_chat_by_contact`,
   "name": "Alice",
   "is_group": false,
   "last_message_time": "2024-01-15T10:30:00+00:00",
-  "last_message": "hello world",       // null when include_last_message=false
-  "last_sender": "1234567890",         // null when include_last_message=false
+  "last_message": "hello world",       // null when include_last_message=false; always null for get_contact_chats
+  "last_sender": "1234567890",         // null when include_last_message=false; always null for get_contact_chats
   "last_is_from_me": false,
   "last_read_time": "2024-01-15T09:00:00+00:00", // how far the chat is read
   "unread": true                       // last message is inbound and unread
@@ -354,7 +363,7 @@ Find a direct message chat with a contact.
 
 #### `get_contact_chats`
 
-List all chats involving a specific contact.
+List all chats involving a specific contact. Does not return last-message bodies.
 
 **Parameters:**
 
@@ -362,11 +371,11 @@ List all chats involving a specific contact.
 
 #### `get_last_interaction`
 
-Get the last message exchanged with a contact.
+Get the last message in one chat.
 
 **Parameters:**
 
-- `phone` (required): Phone number of the contact
+- `jid` (required): Chat JID to read
 
 #### `get_message_context`
 

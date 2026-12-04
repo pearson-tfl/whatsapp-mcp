@@ -173,5 +173,5 @@ def test_get_contact_chats_returns_each_chat_once_with_last_message(messages_db)
     group_chats = [chat for chat in chats if chat["jid"] == "group-1@g.us"]
 
     assert len(group_chats) == 1
-    assert group_chats[0]["last_message"] == "actual chat last message"
-    assert group_chats[0]["last_sender"] == "9999999999@s.whatsapp.net"
+    assert group_chats[0]["last_message"] is None
+    assert group_chats[0]["last_sender"] is None

@@ -399,6 +399,19 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     return output
 
 
+CHAT_JID_REQUIRED = "chat_jid is required to read message bodies"
+
+
+def require_chat_jid(chat_jid: str | None) -> str:
+    """Refuse body-returning reads that are not scoped to one chat."""
+    if chat_jid is None:
+        raise ValueError(CHAT_JID_REQUIRED)
+    scoped = str(chat_jid).strip()
+    if not scoped:
+        raise ValueError(CHAT_JID_REQUIRED)
+    return scoped
+
+
 def format_messages_list(messages: list[Message], show_chat_info: bool = True) -> None:
     output = ""
     if not messages:
@@ -429,7 +442,7 @@ def list_messages(
         after: Optional ISO-8601 formatted string to only return messages after this date
         before: Optional ISO-8601 formatted string to only return messages before this date
         sender_phone_number: Optional phone number to filter messages by sender
-        chat_jid: Optional chat JID to filter messages by chat
+        chat_jid: Chat JID to read (required; body-returning reads are per-chat)
         query: Optional search term to filter messages by content
         limit: Maximum number of messages to return (default 20)
         page: Page number for pagination (default 0)
@@ -441,6 +454,7 @@ def list_messages(
     Returns:
         List of message dictionaries with id, timestamp, sender, content, etc.
     """
+    chat_jid = require_chat_jid(chat_jid)
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
@@ -478,9 +492,8 @@ def list_messages(
             where_clauses.append(f"messages.sender IN ({placeholders})")
             params.extend(aliases)
 
-        if chat_jid:
-            where_clauses.append("messages.chat_jid = ?")
-            params.append(chat_jid)
+        where_clauses.append("messages.chat_jid = ?")
+        params.append(chat_jid)
 
         if query:
             # SQLite's LOWER() only handles ASCII, so LIKE LOWER(...) silently
@@ -522,7 +535,7 @@ def list_messages(
             seen_ids = set()
             messages_with_context = []
             for msg in result:
-                context = get_message_context(msg.id, context_before, context_after)
+                context = get_message_context(msg.id, chat_jid, context_before, context_after)
                 for ctx_msg in context.before:
                     if ctx_msg.id not in seen_ids:
                         seen_ids.add(ctx_msg.id)
@@ -548,8 +561,11 @@ def list_messages(
             conn.close()
 
 
-def get_message_context(message_id: str, before: int = 5, after: int = 5) -> MessageContext:
-    """Get context around a specific message."""
+def get_message_context(
+    message_id: str, chat_jid: str | None = None, before: int = 5, after: int = 5
+) -> MessageContext:
+    """Get context around a specific message in one chat."""
+    chat_jid = require_chat_jid(chat_jid)
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
@@ -560,9 +576,9 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> Mes
             SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type, messages.quoted_message_id, messages.filename
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
-            WHERE messages.id = ?
+            WHERE messages.id = ? AND messages.chat_jid = ?
         """,
-            (message_id,),
+            (message_id, chat_jid),
         )
         msg_data = cursor.fetchone()
 
@@ -832,8 +848,8 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> list[dict[str
                 c.jid,
                 c.name,
                 c.last_message_time,
-                last_msg.content as last_message,
-                last_msg.sender as last_sender,
+                NULL as last_message,
+                NULL as last_sender,
                 last_msg.is_from_me as last_is_from_me,
                 {_last_read_time_select(cursor, "c")}
             FROM chats c
@@ -876,22 +892,21 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> list[dict[str
 
 
 def get_last_interaction(jid: str) -> dict[str, Any] | None:
-    """Get most recent message involving the contact.
+    """Get most recent message in one chat.
 
     Args:
-        jid: The JID of the contact to search for
+        jid: Chat JID to read (required; body-returning reads are per-chat)
 
     Returns:
         Message dictionary or None if no messages found
     """
+    chat_jid = require_chat_jid(jid)
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
 
-        aliases = _sender_aliases(jid)
-        placeholders = ",".join("?" * len(aliases))
         cursor.execute(
-            f"""
+            """
             SELECT
                 m.timestamp,
                 m.sender,
@@ -903,11 +918,11 @@ def get_last_interaction(jid: str) -> dict[str, Any] | None:
                 m.media_type
             FROM messages m
             JOIN chats c ON m.chat_jid = c.jid
-            WHERE m.sender IN ({placeholders}) OR c.jid = ?
+            WHERE m.chat_jid = ?
             ORDER BY m.timestamp DESC
             LIMIT 1
         """,
-            (*aliases, jid),
+            (chat_jid,),
         )
 
         msg_data = cursor.fetchone()
@@ -992,7 +1007,10 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> dict[str, Any]
 
 
 def get_direct_chat_by_contact(sender_phone_number: str) -> dict[str, Any] | None:
-    """Get chat metadata by sender phone number."""
+    """Get chat metadata by sender phone number for that one DM."""
+    identifier = (sender_phone_number or "").strip()
+    if not identifier:
+        raise ValueError("sender_phone_number is required to read a chat")
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
@@ -1012,7 +1030,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> dict[str, Any] | Non
             WHERE c.jid LIKE ? AND c.jid NOT LIKE '%@g.us'
             LIMIT 1
         """,
-            (f"%{sender_phone_number}%",),
+            (f"%{identifier}%",),
         )
 
         chat_data = cursor.fetchone()

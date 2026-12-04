@@ -30,7 +30,7 @@
     },
     {
       "name": "list_messages",
-      "description": "Get messages with filters, date ranges, and sorting"
+      "description": "Get messages from one chat; chat_jid is required"
     },
     {
       "name": "list_chats",
@@ -50,11 +50,11 @@
     },
     {
       "name": "get_last_interaction",
-      "description": "Get last message with a contact"
+      "description": "Get the last message in one chat; jid is the chat JID"
     },
     {
       "name": "get_message_context",
-      "description": "Get messages around a specific message"
+      "description": "Get messages around a specific message in one chat; chat_jid is required"
     },
     {
       "name": "send_message",
