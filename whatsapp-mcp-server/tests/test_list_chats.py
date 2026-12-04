@@ -10,6 +10,7 @@ import sqlite3
 
 import pytest
 
+import main
 import whatsapp
 
 
@@ -72,13 +73,28 @@ def messages_db(tmp_path, monkeypatch):
     return db_path
 
 
-def test_list_chats_with_last_message(messages_db):
-    """Default behavior: include the joined last_message fields."""
+def test_list_chats_omits_last_message_bodies_keeps_sender(messages_db):
+    """list_chats is metadata only: no message text, last_sender kept."""
     chats = whatsapp.list_chats(limit=10)
     assert len(chats) == 1
     assert chats[0]["jid"] == "1234567890@s.whatsapp.net"
     assert chats[0]["name"] == "Alice"
-    assert chats[0]["last_message"] == "hello world"
+    assert chats[0]["last_message"] is None
+    assert chats[0]["last_sender"] == "1234567890"
+    assert "hello world" not in str(chats[0].get("last_message") or "")
+
+
+def test_list_chats_with_last_message(messages_db):
+    """Default include_last_message still omits body text."""
+    chats = whatsapp.list_chats(limit=10, include_last_message=True)
+    assert len(chats) == 1
+    assert chats[0]["last_message"] is None
+    assert chats[0]["last_sender"] == "1234567890"
+
+
+def test_main_list_chats_omits_last_message_bodies(messages_db):
+    chats = main.list_chats(limit=10)
+    assert chats[0]["last_message"] is None
     assert chats[0]["last_sender"] == "1234567890"
 
 
@@ -104,6 +120,23 @@ def test_list_chats_query_filter_with_include_last_message_false(messages_db):
 
     chats = whatsapp.list_chats(query="Bob", include_last_message=False)
     assert chats == []
+
+
+def test_get_direct_chat_by_contact_is_metadata_only(messages_db):
+    chat = whatsapp.get_direct_chat_by_contact("1234567890")
+    assert chat is not None
+    assert chat["jid"] == "1234567890@s.whatsapp.net"
+    assert chat["last_message"] is None
+    assert chat["last_sender"] == "1234567890"
+
+
+def test_get_direct_chat_by_contact_wildcard_does_not_return_a_body(messages_db):
+    chat = whatsapp.get_direct_chat_by_contact("%")
+    if chat is not None:
+        assert chat["last_message"] is None
+        assert "hello world" not in str(chat.get("last_message") or "")
+    else:
+        assert chat is None
 
 
 def test_get_chat_with_last_message(messages_db):
@@ -173,5 +206,5 @@ def test_get_contact_chats_returns_each_chat_once_with_last_message(messages_db)
     group_chats = [chat for chat in chats if chat["jid"] == "group-1@g.us"]
 
     assert len(group_chats) == 1
-    assert group_chats[0]["last_message"] == "actual chat last message"
-    assert group_chats[0]["last_sender"] == "9999999999@s.whatsapp.net"
+    assert group_chats[0]["last_message"] is None
+    assert group_chats[0]["last_sender"] is None
