@@ -310,7 +310,7 @@ All chat tools (`list_chats`, `get_chat`, `get_direct_chat_by_contact`,
   "name": "Alice",
   "is_group": false,
   "last_message_time": "2024-01-15T10:30:00+00:00",
-  "last_message": "hello world",       // always null for list_chats and get_contact_chats; else null when include_last_message=false
+  "last_message": "hello world",       // always null for list_chats, get_contact_chats, and get_direct_chat_by_contact; else null when include_last_message=false
   "last_sender": "1234567890",         // null when include_last_message=false; always null for get_contact_chats
   "last_is_from_me": false,
   "last_read_time": "2024-01-15T09:00:00+00:00", // how far the chat is read

@@ -122,6 +122,23 @@ def test_list_chats_query_filter_with_include_last_message_false(messages_db):
     assert chats == []
 
 
+def test_get_direct_chat_by_contact_is_metadata_only(messages_db):
+    chat = whatsapp.get_direct_chat_by_contact("1234567890")
+    assert chat is not None
+    assert chat["jid"] == "1234567890@s.whatsapp.net"
+    assert chat["last_message"] is None
+    assert chat["last_sender"] == "1234567890"
+
+
+def test_get_direct_chat_by_contact_wildcard_does_not_return_a_body(messages_db):
+    chat = whatsapp.get_direct_chat_by_contact("%")
+    if chat is not None:
+        assert chat["last_message"] is None
+        assert "hello world" not in str(chat.get("last_message") or "")
+    else:
+        assert chat is None
+
+
 def test_get_chat_with_last_message(messages_db):
     chat = whatsapp.get_chat("1234567890@s.whatsapp.net")
     assert chat is not None

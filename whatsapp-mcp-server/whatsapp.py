@@ -1015,22 +1015,26 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> dict[str, Any] | Non
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
 
+        candidates = [identifier]
+        if "@" not in identifier:
+            candidates.append(f"{identifier}@s.whatsapp.net")
+        placeholders = ",".join("?" * len(candidates))
         cursor.execute(
             f"""
             SELECT
                 c.jid,
                 c.name,
                 c.last_message_time,
-                m.content as last_message,
+                NULL as last_message,
                 m.sender as last_sender,
                 m.is_from_me as last_is_from_me,
                 {_last_read_time_select(cursor, "c")}
             FROM chats c
             {_last_message_join("c", "m")}
-            WHERE c.jid LIKE ? AND c.jid NOT LIKE '%@g.us'
+            WHERE c.jid IN ({placeholders}) AND c.jid NOT LIKE '%@g.us'
             LIMIT 1
         """,
-            (f"%{identifier}%",),
+            tuple(candidates),
         )
 
         chat_data = cursor.fetchone()

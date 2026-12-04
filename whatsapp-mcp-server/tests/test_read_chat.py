@@ -43,14 +43,14 @@ def _make_messages_db(path):
         ("chat-b@s.whatsapp.net", "Chat B", "2024-01-15 11:00:00+00:00"),
     )
     rows = []
-    for i in range(8):
+    for i in range(60):
         rows.append(
             (
                 f"a-{i}",
                 "chat-a@s.whatsapp.net",
                 "chat-a",
                 f"payload-{i:04d}-" + ("x" * 80),
-                f"2024-01-15 10:{i:02d}:00+00:00",
+                f"2024-01-15 10:00:{i:02d}+00:00",
                 0,
                 None,
             )
@@ -99,6 +99,7 @@ def test_helper_per_chat_query_returns_only_that_chat(messages_db):
         query="payload",
     )
     assert meta["row_count"] == len(messages)
+    assert len(messages) == read_chat.HARD_ROW_CAP
     assert all(m["chat_jid"] == "chat-a@s.whatsapp.net" for m in messages)
     assert all(SECRET_BODY not in (m.get("content") or "") for m in messages)
 
@@ -108,8 +109,8 @@ def test_helper_respects_row_cap(messages_db):
         chat_jid="chat-a@s.whatsapp.net",
         limit=3,
     )
-    assert len(messages) <= 3
-    assert meta["row_count"] <= 3
+    assert len(messages) == 3
+    assert meta["row_count"] == 3
     assert meta["row_cap"] == read_chat.HARD_ROW_CAP
 
 
@@ -118,7 +119,7 @@ def test_helper_clamps_limit_to_hard_row_cap(messages_db):
         chat_jid="chat-a@s.whatsapp.net",
         limit=10_000,
     )
-    assert len(messages) <= read_chat.HARD_ROW_CAP
+    assert len(messages) == read_chat.HARD_ROW_CAP
     assert meta["row_cap"] == read_chat.HARD_ROW_CAP
 
 
@@ -131,7 +132,7 @@ def test_helper_respects_byte_cap(messages_db):
     assert len(encoded) <= 200
     assert meta["byte_count"] == len(encoded)
     assert meta["byte_cap"] == read_chat.HARD_BYTE_CAP
-    assert len(messages) < 8
+    assert len(messages) < read_chat.HARD_ROW_CAP
 
 
 def test_helper_keeps_query_noise_off_stdout(messages_db, monkeypatch, capsys):
