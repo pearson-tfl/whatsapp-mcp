@@ -678,18 +678,18 @@ def list_chats(
     """Get chats matching the specified criteria.
 
     Returns:
-        List of chat dictionaries with jid, name, is_group, last_message, etc.
+        List of chat dictionaries with jid, name, is_group, last_message_time,
+        last_sender, and unread. last_message is always null.
     """
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
 
         # The last message is always joined — is_from_me feeds the unread
-        # flag — but its content is only selected when asked for. The columns
-        # are referenced by tuple index downstream, so the result shape stays
-        # constant across the branch.
+        # flag. list_chats never returns message text (multi-chat body leak).
+        # last_sender is kept when asked for. Column indexes stay constant.
         if include_last_message:
-            last_message_select = "messages.content as last_message, messages.sender as last_sender"
+            last_message_select = "NULL as last_message, messages.sender as last_sender"
         else:
             last_message_select = "NULL as last_message, NULL as last_sender"
 

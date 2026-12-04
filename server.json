@@ -34,7 +34,7 @@
     },
     {
       "name": "list_chats",
-      "description": "List all chats with metadata"
+      "description": "List chats with metadata only; no last-message bodies"
     },
     {
       "name": "get_chat",

@@ -10,6 +10,7 @@ import sqlite3
 
 import pytest
 
+import main
 import whatsapp
 
 
@@ -72,13 +73,28 @@ def messages_db(tmp_path, monkeypatch):
     return db_path
 
 
-def test_list_chats_with_last_message(messages_db):
-    """Default behavior: include the joined last_message fields."""
+def test_list_chats_omits_last_message_bodies_keeps_sender(messages_db):
+    """list_chats is metadata only: no message text, last_sender kept."""
     chats = whatsapp.list_chats(limit=10)
     assert len(chats) == 1
     assert chats[0]["jid"] == "1234567890@s.whatsapp.net"
     assert chats[0]["name"] == "Alice"
-    assert chats[0]["last_message"] == "hello world"
+    assert chats[0]["last_message"] is None
+    assert chats[0]["last_sender"] == "1234567890"
+    assert "hello world" not in str(chats[0].get("last_message") or "")
+
+
+def test_list_chats_with_last_message(messages_db):
+    """Default include_last_message still omits body text."""
+    chats = whatsapp.list_chats(limit=10, include_last_message=True)
+    assert len(chats) == 1
+    assert chats[0]["last_message"] is None
+    assert chats[0]["last_sender"] == "1234567890"
+
+
+def test_main_list_chats_omits_last_message_bodies(messages_db):
+    chats = main.list_chats(limit=10)
+    assert chats[0]["last_message"] is None
     assert chats[0]["last_sender"] == "1234567890"
 
 

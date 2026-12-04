@@ -227,12 +227,12 @@ def list_chats(
         query: Search term to filter chats by name or JID
         limit: Max chats to return (default 50, max 200)
         page: Page number for pagination (default 0)
-        include_last_message: Include the last message in each chat (default True)
+        include_last_message: Include last_sender (default True). last_message is always null.
         sort_by: "last_active" (default, most recent first) or "name" (alphabetical)
 
     Returns:
-        Chat dictionaries with jid, name, is_group, last_message_time, last_message,
-        last_sender, last_is_from_me, last_read_time and unread. `last_read_time` is
+        Chat dictionaries with jid, name, is_group, last_message_time, last_message
+        (always null), last_sender, last_is_from_me, last_read_time and unread. `last_read_time` is
         how far the chat has been read on any device (null if never reported); `unread`
         is true when the last message is inbound and newer than that marker, so chats
         already read on the phone are not reported as unread.
