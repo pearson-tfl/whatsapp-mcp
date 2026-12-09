@@ -104,7 +104,8 @@ def read_chat(
     byte_limit = _clamp(max_bytes, HARD_BYTE_CAP)
     if offset < 0:
         raise ValueError("offset must be 0 or more")
-    _, empty_encoded = _encode_stdout([], offset)
+    # Room for the largest header: every row skipped as oversized.
+    _, empty_encoded = _encode_stdout([], offset, row_limit)
     if byte_limit < len(empty_encoded):
         raise ValueError("max_bytes is below the empty result size")
     captured = io.StringIO()

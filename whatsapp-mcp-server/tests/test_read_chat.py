@@ -143,7 +143,7 @@ def test_helper_keeps_query_noise_off_stdout(messages_db, monkeypatch, capsys):
         return []
 
     monkeypatch.setattr(whatsapp, "list_messages", boom)
-    empty_size = len(read_chat._encode_stdout([])[1])
+    empty_size = len(read_chat._encode_stdout([], 0, read_chat.HARD_ROW_CAP)[1])
     messages, meta = read_chat.read_chat(chat_jid="chat-a@s.whatsapp.net", max_bytes=empty_size)
     captured = capsys.readouterr()
     assert messages == []
@@ -222,3 +222,18 @@ def test_helper_main_rejects_negative_offset_without_output(messages_db, capsys)
     captured = capsys.readouterr()
     assert excinfo.value.code == 2
     assert captured.out == ""
+
+
+def test_helper_stays_within_every_accepted_byte_cap_and_still_advances(messages_db, capsys):
+    accepted = 0
+    for cap in range(100, 400):
+        try:
+            read_chat.main(["--chat-jid", "chat-a@s.whatsapp.net", "--max-bytes", str(cap)])
+        except SystemExit:
+            capsys.readouterr()
+            continue
+        out = capsys.readouterr().out
+        accepted += 1
+        assert len(out.encode("utf-8")) <= cap
+        assert json.loads(out)["meta"]["next_offset"] > 0
+    assert accepted > 0
