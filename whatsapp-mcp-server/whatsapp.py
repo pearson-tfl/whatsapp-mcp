@@ -434,6 +434,7 @@ def list_messages(
     include_context: bool = True,
     context_before: int = 1,
     context_after: int = 1,
+    offset: int | None = None,
     sort_by: str = "newest",
 ) -> list[dict[str, Any]]:
     """Get messages matching the specified criteria with optional context.
@@ -449,6 +450,7 @@ def list_messages(
         include_context: Whether to include messages before and after matches (default True)
         context_before: Number of messages to include before each match (default 1)
         context_after: Number of messages to include after each match (default 1)
+        offset: Rows to skip, overriding page * limit (default None)
         sort_by: Sort order - "newest" (default) or "oldest" for chronological ordering
 
     Returns:
@@ -505,7 +507,8 @@ def list_messages(
             query_parts.append("WHERE " + " AND ".join(where_clauses))
 
         # Add sorting and pagination
-        offset = page * limit
+        if offset is None:
+            offset = page * limit
         order = "DESC" if sort_by == "newest" else "ASC"
         query_parts.append(f"ORDER BY messages.timestamp {order}")
         query_parts.append("LIMIT ? OFFSET ?")

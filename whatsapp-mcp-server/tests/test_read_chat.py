@@ -1,5 +1,6 @@
 """Per-chat helper: required chat id, optional query, hard caps, no dump."""
 
+import json
 import sqlite3
 
 import pytest
@@ -141,13 +142,13 @@ def test_helper_keeps_query_noise_off_stdout(messages_db, monkeypatch, capsys):
         return []
 
     monkeypatch.setattr(whatsapp, "list_messages", boom)
-    messages, meta = read_chat.read_chat(chat_jid="chat-a@s.whatsapp.net", max_bytes=95)
+    messages, meta = read_chat.read_chat(chat_jid="chat-a@s.whatsapp.net", max_bytes=114)
     captured = capsys.readouterr()
     assert messages == []
     assert "synthetic" not in captured.out
     assert "synthetic" in captured.err
     _meta, encoded = read_chat._encode_stdout(messages)
-    assert len(encoded) <= 95
+    assert len(encoded) <= 114
     assert meta["byte_count"] == len(encoded)
 
 
@@ -176,3 +177,17 @@ def test_helper_main_without_chat_jid_exits_nonzero_without_bodies(messages_db, 
     combined = captured.out + captured.err
     assert SECRET_BODY not in combined
     assert "payload" not in combined
+
+
+def test_helper_walks_one_chat_back_to_its_first_message_without_gaps(messages_db, capsys):
+    # A byte cap that cuts every page short must not skip the cut rows.
+    ids, offset = [], 0
+    for _ in range(60):
+        read_chat.main(["--chat-jid", "chat-a@s.whatsapp.net", "--offset", str(offset), "--max-bytes", "2000"])
+        payload = json.loads(capsys.readouterr().out)
+        if not payload["messages"]:
+            break
+        assert 0 < len(payload["messages"]) < read_chat.HARD_ROW_CAP
+        ids += [m["id"] for m in payload["messages"]]
+        offset = payload["meta"]["next_offset"]
+    assert ids == [f"a-{i}" for i in range(59, -1, -1)]

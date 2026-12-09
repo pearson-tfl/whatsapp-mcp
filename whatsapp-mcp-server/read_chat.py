@@ -21,7 +21,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Read WhatsApp messages from one chat. "
             f"Hard caps: {HARD_ROW_CAP} rows, {HARD_BYTE_CAP} stdout JSON bytes "
             "(including the trailing newline). "
-            "Requires --chat-jid; optional --query filters within that chat."
+            "Requires --chat-jid; optional --query filters within that chat; "
+            "--offset N reads further back; pass each reply's meta.next_offset."
         )
     )
     parser.add_argument(
@@ -42,6 +43,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Max rows (default and hard cap {HARD_ROW_CAP})",
     )
     parser.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="Messages to skip, newest first (default 0); pass the previous meta.next_offset",
+    )
+    parser.add_argument(
         "--max-bytes",
         type=int,
         default=HARD_BYTE_CAP,
@@ -56,7 +63,7 @@ def _clamp(value: int, cap: int) -> int:
     return min(value, cap)
 
 
-def _encode_stdout(messages: list[dict[str, Any]]) -> tuple[dict[str, int], bytes]:
+def _encode_stdout(messages: list[dict[str, Any]], offset: int = 0) -> tuple[dict[str, int], bytes]:
     byte_count = 0
     meta = {
         "row_count": len(messages),
@@ -71,6 +78,7 @@ def _encode_stdout(messages: list[dict[str, Any]]) -> tuple[dict[str, int], byte
             "byte_count": byte_count,
             "row_cap": HARD_ROW_CAP,
             "byte_cap": HARD_BYTE_CAP,
+            "next_offset": offset + len(messages),
         }
         encoded = json.dumps({"meta": meta, "messages": messages}, ensure_ascii=False).encode("utf-8") + b"\n"
         if len(encoded) == byte_count:
@@ -88,11 +96,14 @@ def read_chat(
     query: str | None = None,
     limit: int = HARD_ROW_CAP,
     max_bytes: int = HARD_BYTE_CAP,
+    offset: int = 0,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     scoped = whatsapp.require_chat_jid(chat_jid)
     row_limit = _clamp(limit, HARD_ROW_CAP)
     byte_limit = _clamp(max_bytes, HARD_BYTE_CAP)
-    _, empty_encoded = _encode_stdout([])
+    if offset < 0:
+        raise ValueError("offset must be 0 or more")
+    _, empty_encoded = _encode_stdout([], offset)
     if byte_limit < len(empty_encoded):
         raise ValueError("max_bytes is below the empty result size")
     captured = io.StringIO()
@@ -101,16 +112,17 @@ def read_chat(
             chat_jid=scoped,
             query=query,
             limit=row_limit,
+            offset=offset,
             include_context=False,
         )
     noise = captured.getvalue()
     if noise:
         print(noise, file=sys.stderr, end="")
     capped: list[dict[str, Any]] = []
-    meta, _encoded = _encode_stdout(capped)
+    meta, _encoded = _encode_stdout(capped, offset)
     for message in messages:
         candidate = [*capped, message]
-        candidate_meta, candidate_encoded = _encode_stdout(candidate)
+        candidate_meta, candidate_encoded = _encode_stdout(candidate, offset)
         if len(candidate_encoded) > byte_limit:
             break
         capped = candidate
@@ -127,11 +139,12 @@ def main(argv: list[str] | None = None) -> None:
             query=args.query,
             limit=args.limit,
             max_bytes=args.max_bytes,
+            offset=args.offset,
         )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(2) from exc
-    _, encoded = _encode_stdout(messages)
+    _, encoded = _encode_stdout(messages, args.offset)
     sys.stdout.buffer.write(encoded)
 
 
