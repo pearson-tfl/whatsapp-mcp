@@ -63,7 +63,7 @@ def _clamp(value: int, cap: int) -> int:
     return min(value, cap)
 
 
-def _encode_stdout(messages: list[dict[str, Any]], offset: int = 0) -> tuple[dict[str, int], bytes]:
+def _encode_stdout(messages: list[dict[str, Any]], offset: int = 0, skipped: int = 0) -> tuple[dict[str, int], bytes]:
     byte_count = 0
     meta = {
         "row_count": len(messages),
@@ -78,7 +78,8 @@ def _encode_stdout(messages: list[dict[str, Any]], offset: int = 0) -> tuple[dic
             "byte_count": byte_count,
             "row_cap": HARD_ROW_CAP,
             "byte_cap": HARD_BYTE_CAP,
-            "next_offset": offset + len(messages),
+            "next_offset": offset + len(messages) + skipped,
+            "skipped_oversized": skipped,
         }
         encoded = json.dumps({"meta": meta, "messages": messages}, ensure_ascii=False).encode("utf-8") + b"\n"
         if len(encoded) == byte_count:
@@ -119,12 +120,18 @@ def read_chat(
     if noise:
         print(noise, file=sys.stderr, end="")
     capped: list[dict[str, Any]] = []
+    skipped = 0
     meta, _encoded = _encode_stdout(capped, offset)
     for message in messages:
         candidate = [*capped, message]
-        candidate_meta, candidate_encoded = _encode_stdout(candidate, offset)
+        candidate_meta, candidate_encoded = _encode_stdout(candidate, offset, skipped)
         if len(candidate_encoded) > byte_limit:
-            break
+            if capped:
+                break
+            # A message too big for any page is skipped and counted, so the walk never stalls.
+            skipped += 1
+            meta, _encoded = _encode_stdout(capped, offset, skipped)
+            continue
         capped = candidate
         meta = candidate_meta
     return capped, meta
@@ -144,7 +151,7 @@ def main(argv: list[str] | None = None) -> None:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(2) from exc
-    _, encoded = _encode_stdout(messages, args.offset)
+    _, encoded = _encode_stdout(messages, args.offset, meta["skipped_oversized"])
     sys.stdout.buffer.write(encoded)
 
 

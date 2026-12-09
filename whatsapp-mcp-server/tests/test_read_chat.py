@@ -127,10 +127,11 @@ def test_helper_clamps_limit_to_hard_row_cap(messages_db):
 def test_helper_respects_byte_cap(messages_db):
     messages, meta = read_chat.read_chat(
         chat_jid="chat-a@s.whatsapp.net",
-        max_bytes=200,
+        max_bytes=600,
     )
     _meta, encoded = read_chat._encode_stdout(messages)
-    assert len(encoded) <= 200
+    assert 0 < len(messages)
+    assert len(encoded) <= 600
     assert meta["byte_count"] == len(encoded)
     assert meta["byte_cap"] == read_chat.HARD_BYTE_CAP
     assert len(messages) < read_chat.HARD_ROW_CAP
@@ -142,13 +143,14 @@ def test_helper_keeps_query_noise_off_stdout(messages_db, monkeypatch, capsys):
         return []
 
     monkeypatch.setattr(whatsapp, "list_messages", boom)
-    messages, meta = read_chat.read_chat(chat_jid="chat-a@s.whatsapp.net", max_bytes=114)
+    empty_size = len(read_chat._encode_stdout([])[1])
+    messages, meta = read_chat.read_chat(chat_jid="chat-a@s.whatsapp.net", max_bytes=empty_size)
     captured = capsys.readouterr()
     assert messages == []
     assert "synthetic" not in captured.out
     assert "synthetic" in captured.err
     _meta, encoded = read_chat._encode_stdout(messages)
-    assert len(encoded) <= 114
+    assert len(encoded) <= empty_size
     assert meta["byte_count"] == len(encoded)
 
 
@@ -191,3 +193,32 @@ def test_helper_walks_one_chat_back_to_its_first_message_without_gaps(messages_d
         ids += [m["id"] for m in payload["messages"]]
         offset = payload["meta"]["next_offset"]
     assert ids == [f"a-{i}" for i in range(59, -1, -1)]
+
+
+def test_helper_walks_past_a_message_larger_than_the_byte_cap(messages_db, capsys):
+    conn = sqlite3.connect(messages_db)
+    conn.execute(
+        "INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me) VALUES (?, ?, ?, ?, ?, ?)",
+        ("a-big", "chat-a@s.whatsapp.net", "chat-a", "y" * 40_000, "2024-01-15 10:00:30.500+00:00", 0),
+    )
+    conn.commit()
+    conn.close()
+    ids, skipped, offset = [], 0, 0
+    for _ in range(10):
+        read_chat.main(["--chat-jid", "chat-a@s.whatsapp.net", "--offset", str(offset)])
+        payload = json.loads(capsys.readouterr().out)
+        ids += [m["id"] for m in payload["messages"]]
+        skipped += payload["meta"]["skipped_oversized"]
+        if payload["meta"]["next_offset"] == offset:
+            break
+        offset = payload["meta"]["next_offset"]
+    assert ids == [f"a-{i}" for i in range(59, -1, -1)]
+    assert skipped == 1
+
+
+def test_helper_main_rejects_negative_offset_without_output(messages_db, capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        read_chat.main(["--chat-jid", "chat-a@s.whatsapp.net", "--offset", "-1"])
+    captured = capsys.readouterr()
+    assert excinfo.value.code == 2
+    assert captured.out == ""

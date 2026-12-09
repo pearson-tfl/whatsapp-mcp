@@ -183,7 +183,7 @@ Get messages from **one chat**, with optional content filter, date ranges, and s
 
 #### `whatsapp-read-chat` (CLI helper)
 
-Per-chat read that reuses the server's `list_messages` query. Required `--chat-jid`, optional `--query`, hard caps of 50 rows and 32768 stdout JSON bytes (including the trailing newline). `--offset N` reads further back in the same chat, newest first: pass each reply's `meta.next_offset` to get the next capped page with no gaps. No store-dump mode.
+Per-chat read that reuses the server's `list_messages` query. Required `--chat-jid`, optional `--query`, hard caps of 50 rows and 32768 stdout JSON bytes (including the trailing newline). `--offset N` reads further back in the same chat, newest first: pass each reply's `meta.next_offset` to get the next capped page with no gaps. A single message larger than the byte cap is skipped and counted in `meta.skipped_oversized`. No store-dump mode.
 
 ```bash
 uv run whatsapp-read-chat --chat-jid '12025551234@s.whatsapp.net' --query 'meeting'
