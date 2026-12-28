@@ -36,6 +36,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 
 DEFAULT_LABEL = "com.whatsapp-bridge"
 DEFAULT_AGENT_URL = "http://localhost:8788"
@@ -287,6 +288,10 @@ def recount_labels_against_backup(messages_db: pathlib.Path, backup_path: pathli
     }
 
 
+def has_label_drift(counts: dict[str, int]) -> bool:
+    return counts["changed_sender"] > 0 or counts["changed_is_from_me"] > 0 or counts["missing_from_live"] > 0
+
+
 def _launchd_target(label: str) -> str:
     return f"gui/{os.getuid()}/{label}"
 
@@ -310,7 +315,7 @@ def _probe_launchd_service(target: str) -> bool:
     raise RunnerError(f"launchctl print {target} failed (exit {res.returncode})" + (f": {detail}" if detail else ""))
 
 
-def stop_launchd_service(label: str, on_stop_attempt=None) -> None:
+def stop_launchd_service(label: str, on_stop_attempt: Callable[[], None] | None = None) -> None:
     target = _launchd_target(label)
     if not _probe_launchd_service(target):
         return
@@ -362,9 +367,14 @@ def restart_launchd_service(label: str, plist_path: pathlib.Path) -> None:
         raise RunnerError(f"failed to kickstart {label}: {detail or f'exit {kick.returncode}'}")
 
 
-def read_code_from_fd(read_fd: int, timeout: float) -> str:
-    """Read a single newline-terminated pairing code from a pipe FD."""
+def read_code_from_fd(read_fd: int, timeout: float) -> tuple[str, bool]:
+    """Read one newline-terminated pairing code from a pipe FD without closing it.
+
+    Returns (code, eof_seen). Keeping the write end open while the login window
+    is active lets the caller detect immediate expiry via EOF before delivery.
+    """
     buf = bytearray()
+    eof_seen = False
     deadline = time.monotonic() + timeout
     while True:
         remaining = deadline - time.monotonic()
@@ -375,6 +385,7 @@ def read_code_from_fd(read_fd: int, timeout: float) -> str:
             continue
         chunk = os.read(read_fd, 64)
         if not chunk:
+            eof_seen = True
             break
         buf.extend(chunk)
         if b"\n" in buf or len(buf) >= 128:
@@ -384,7 +395,15 @@ def read_code_from_fd(read_fd: int, timeout: float) -> str:
         raise RunnerError("bridge exited without providing a pairing code")
     if any(ord(ch) < 0x20 for ch in line):
         raise RunnerError("bridge returned a malformed pairing code")
-    return line
+    return line, eof_seen
+
+
+def code_pipe_closed(read_fd: int, timeout: float) -> bool:
+    """Return True if the bridge closed the code pipe within timeout (window ended)."""
+    ready, _, _ = select.select([read_fd], [], [], timeout)
+    if not ready:
+        return False
+    return os.read(read_fd, 1) == b""
 
 
 def format_code_message(code: str, now_local: datetime.datetime | None = None) -> str:
@@ -568,10 +587,7 @@ def run(argv: list[str]) -> int:
                 f"changed_is_from_me={counts['changed_is_from_me']} "
                 f"missing_from_live={counts['missing_from_live']}\n"
             )
-            drifted = (
-                counts["changed_sender"] > 0 or counts["changed_is_from_me"] > 0 or counts["missing_from_live"] > 0
-            )
-            return 1 if drifted else 0
+            return 1 if has_label_drift(counts) else 0
 
         recipient_jid, phone_digits = read_john_jid(env_file)
         secrets.extend([recipient_jid, phone_digits])
@@ -610,7 +626,7 @@ def run(argv: list[str]) -> int:
 
         prev_sigterm = signal.getsignal(signal.SIGTERM)
 
-        def on_sigterm(_signum: int, _frame) -> None:
+        def on_sigterm(_signum: int, _frame: object) -> None:
             raise KeyboardInterrupt("terminated by SIGTERM")
 
         signal.signal(signal.SIGTERM, on_sigterm)
@@ -659,7 +675,7 @@ def run(argv: list[str]) -> int:
                 proc.stdin = None
 
             try:
-                code = read_code_from_fd(r_fd, CODE_WAIT_TIMEOUT_SECONDS)
+                code, eof_seen = read_code_from_fd(r_fd, CODE_WAIT_TIMEOUT_SECONDS)
             except RunnerError as exc:
                 os.close(r_fd)
                 r_fd = None
@@ -673,16 +689,11 @@ def run(argv: list[str]) -> int:
                     raise RunnerError(f"{exc}: {detail}") from exc
                 raise
             secrets.append(code)
-            os.close(r_fd)
-            r_fd = None
 
-            # Confirm the bridge is still alive waiting on the login socket
-            # before delivering the code; never send a code that already expired.
-            try:
-                proc.wait(timeout=BRIDGE_LIVENESS_WAIT_SECONDS)
-            except subprocess.TimeoutExpired:
-                pass
-            if proc.poll() is None:
+            # Confirm the bridge still holds the code pipe open (login window
+            # still active) and has not exited before delivering the code.
+            window_closed = eof_seen or code_pipe_closed(r_fd, BRIDGE_LIVENESS_WAIT_SECONDS)
+            if not window_closed and proc.poll() is None:
                 message = format_code_message(code)
                 send_code_via_agent_bridge(args.agent_bridge_url, auth_header, recipient_jid, message)
 
@@ -733,15 +744,14 @@ def run(argv: list[str]) -> int:
                 return fail("interrupted")
             return fail(str(run_error))
 
-        if outcome == "paired":
-            counts = recount_labels_against_backup(messages_db, backup_path)
-            if counts["changed_sender"] > 0 or counts["changed_is_from_me"] > 0 or counts["missing_from_live"] > 0:
-                return fail(
-                    f"label recount against {backup_path.name} failed: "
-                    f"changed_sender={counts['changed_sender']} "
-                    f"changed_is_from_me={counts['changed_is_from_me']} "
-                    f"missing_from_live={counts['missing_from_live']}"
-                )
+        counts = recount_labels_against_backup(messages_db, backup_path)
+        if has_label_drift(counts):
+            return fail(
+                f"label recount against {backup_path.name} failed: "
+                f"changed_sender={counts['changed_sender']} "
+                f"changed_is_from_me={counts['changed_is_from_me']} "
+                f"missing_from_live={counts['missing_from_live']}"
+            )
 
         assert outcome in ("paired", "expired")
         sys.stdout.write(outcome + "\n")

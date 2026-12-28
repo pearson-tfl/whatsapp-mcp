@@ -298,12 +298,18 @@ func runPairPhoneOnce(ctx context.Context, cli pairPhoneClient, phone string, co
 		select {
 		case <-runCtx.Done():
 			if codeRequested && errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				if closeErr := closeSink(); closeErr != nil {
+					return "", sanitizePairError(fmt.Errorf("failed to close pairing code sink: %w", closeErr), phone, issuedCode)
+				}
 				return pairOutcomeExpired, nil
 			}
 			return "", sanitizePairError(runCtx.Err(), phone, issuedCode)
 		case evt, ok := <-qrChan:
 			if !ok {
 				if codeRequested {
+					if closeErr := closeSink(); closeErr != nil {
+						return "", sanitizePairError(fmt.Errorf("failed to close pairing code sink: %w", closeErr), phone, issuedCode)
+					}
 					return pairOutcomeExpired, nil
 				}
 				return "", errors.New("login channel closed before a pairing code was requested")
@@ -323,17 +329,23 @@ func runPairPhoneOnce(ctx context.Context, cli pairPhoneClient, phone string, co
 					return "", errors.New("PairPhone returned an empty pairing code")
 				}
 				issuedCode = code
+				// Keep codeSink open while the login window remains active;
+				// closing it on return signals window closure to the runner
+				// before session-store cleanup runs.
 				if _, writeErr := io.WriteString(codeSink, code+"\n"); writeErr != nil {
 					return "", sanitizePairError(fmt.Errorf("failed to deliver pairing code: %w", writeErr), phone, issuedCode)
 				}
+			case whatsmeow.QRChannelSuccess.Event:
 				if closeErr := closeSink(); closeErr != nil {
 					return "", sanitizePairError(fmt.Errorf("failed to close pairing code sink: %w", closeErr), phone, issuedCode)
 				}
-			case whatsmeow.QRChannelSuccess.Event:
 				cli.WaitPostPair(runCtx)
 				return pairOutcomePaired, nil
 			case whatsmeow.QRChannelTimeout.Event:
 				if codeRequested {
+					if closeErr := closeSink(); closeErr != nil {
+						return "", sanitizePairError(fmt.Errorf("failed to close pairing code sink: %w", closeErr), phone, issuedCode)
+					}
 					return pairOutcomeExpired, nil
 				}
 				return "", errors.New("login socket timed out before a pairing code was requested")

@@ -103,6 +103,7 @@ func (f *fakePairClient) Disconnect() {
 }
 
 type recordingWriteCloser struct {
+	mu       sync.Mutex
 	buf      bytes.Buffer
 	closed   bool
 	writeErr error
@@ -110,6 +111,8 @@ type recordingWriteCloser struct {
 }
 
 func (w *recordingWriteCloser) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.writeErr != nil {
 		return 0, w.writeErr
 	}
@@ -117,8 +120,22 @@ func (w *recordingWriteCloser) Write(p []byte) (int, error) {
 }
 
 func (w *recordingWriteCloser) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.closed = true
 	return w.closeErr
+}
+
+func (w *recordingWriteCloser) len() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Len()
+}
+
+func (w *recordingWriteCloser) isClosed() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.closed
 }
 
 func TestRunPairPhoneOnceWaitsForFirstQRIgnoresLaterCodesAndPairs(t *testing.T) {
@@ -601,6 +618,65 @@ func TestExecutePairPhoneCLIFailsWhenCleanupFails(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), secretPhone) || strings.Contains(stderr.String(), secretCode) {
 		t.Errorf("stderr leaked secret: %q", stderr.String())
+	}
+}
+
+func TestRunPairPhoneOnceKeepsCodeSinkOpenDuringWindowAndClosesBeforeCleanup(t *testing.T) {
+	qrCh := make(chan whatsmeow.QRChannelItem, 4)
+	sink := &recordingWriteCloser{}
+	sinkOpenDuringWindow := false
+	sinkClosedAtCleanup := false
+
+	fake := &fakePairClient{
+		qrChan:   qrCh,
+		pairCode: "HOLD-1234",
+		onConnect: func(f *fakePairClient) {
+			go func() {
+				qrCh <- whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "qr-1"}
+			}()
+		},
+		onPair: func(f *fakePairClient) {
+			go func() {
+				// Wait briefly until runPairPhoneOnce writes the code to sink while
+				// still listening on qrCh.
+				deadline := time.Now().Add(time.Second)
+				for time.Now().Before(deadline) {
+					if sink.len() > 0 {
+						sinkOpenDuringWindow = !sink.isClosed()
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+				qrCh <- whatsmeow.QRChannelTimeout
+				close(qrCh)
+			}()
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	rc := executePairPhoneCLI(
+		context.Background(),
+		3,
+		strings.NewReader("447700900123\n"),
+		&stdout,
+		&stderr,
+		func(_ context.Context) (pairPhoneClient, func() error, error) {
+			return fake, func() error {
+				sinkClosedAtCleanup = sink.isClosed()
+				return nil
+			}, nil
+		},
+		func(_ int) (io.WriteCloser, error) { return sink, nil },
+	)
+
+	if rc != 1 || stdout.String() != "expired\n" {
+		t.Fatalf("got rc=%d stdout=%q stderr=%q, want rc=1 stdout=expired", rc, stdout.String(), stderr.String())
+	}
+	if !sinkOpenDuringWindow {
+		t.Error("code sink was closed while login window was still open; want open until window closes")
+	}
+	if !sinkClosedAtCleanup {
+		t.Error("code sink was still open when cleanup started; want closed before cleanup")
 	}
 }
 

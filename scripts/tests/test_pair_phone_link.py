@@ -96,6 +96,7 @@ def make_fixture(
     bridge_code: str = FAKE_CODE,
     bridge_wait_for_file: pathlib.Path | None = None,
     bridge_delay_after_code: float = 0.0,
+    bridge_cleanup_delay: float = 0.0,
     bridge_skip_code: bool = False,
     bridge_stderr: str = "",
     write_token: bool = True,
@@ -103,6 +104,8 @@ def make_fixture(
     env_content: str = f'JOHN_JID="{FAKE_JID}"\n',
     initially_loaded: bool = True,
     launchctl_print_exit: int | None = None,
+    launchctl_bootout_exit: int | None = None,
+    launchctl_kickstart_exit: int | None = None,
     launchctl_sigterm_parent_on_bootout: bool = False,
     mutate_db_on_kickstart: bool = False,
 ) -> dict[str, pathlib.Path]:
@@ -167,12 +170,17 @@ with log.open("a", encoding="utf-8") as f:
     f.write("launchctl " + " ".join(args) + "\\n")
 cmd = args[0] if args else ""
 forced_print_exit = {launchctl_print_exit!r}
+forced_bootout_exit = {launchctl_bootout_exit!r}
+forced_kickstart_exit = {launchctl_kickstart_exit!r}
 if cmd == "print":
     if forced_print_exit is not None:
         sys.stderr.write("launchctl error\\n")
         sys.exit(forced_print_exit)
     sys.exit(0 if state.exists() else 113)
 elif cmd == "bootout":
+    if forced_bootout_exit is not None:
+        sys.stderr.write("bootout error\\n")
+        sys.exit(forced_bootout_exit)
     if state.exists():
         state.unlink()
         if {launchctl_sigterm_parent_on_bootout!r}:
@@ -184,6 +192,9 @@ elif cmd == "bootstrap":
     state.write_text("loaded\\n", encoding="utf-8")
     sys.exit(0)
 elif cmd == "kickstart":
+    if forced_kickstart_exit is not None:
+        sys.stderr.write("kickstart error\\n")
+        sys.exit(forced_kickstart_exit)
     if {mutate_db_on_kickstart!r}:
         conn = sqlite3.connect(str(db_path))
         conn.execute("UPDATE messages SET sender = 'overwritten', is_from_me = 1 WHERE id = 'm1'")
@@ -227,10 +238,11 @@ def on_term(signum, frame):
     sys.exit(143)
 signal.signal(signal.SIGTERM, on_term)
 
+sink = None
 if not {bridge_skip_code!r}:
-    with os.fdopen(fd, "w", encoding="utf-8") as sink:
-        sink.write({bridge_code!r} + "\\n")
-        sink.flush()
+    sink = os.fdopen(fd, "w", encoding="utf-8")
+    sink.write({bridge_code!r} + "\\n")
+    sink.flush()
 
 wait_file = {wait_path_str!r}
 if wait_file:
@@ -243,6 +255,15 @@ if wait_file:
 delay = {bridge_delay_after_code!r}
 if delay > 0:
     time.sleep(delay)
+
+# Close the code pipe when the login window ends, BEFORE cleanup runs,
+# matching pair_phone.go's contract.
+if sink is not None:
+    sink.close()
+
+cleanup_delay = {bridge_cleanup_delay!r}
+if cleanup_delay > 0:
+    time.sleep(cleanup_delay)
 
 if {bridge_stderr!r}:
     sys.stderr.write({bridge_stderr!r} + "\\n")
@@ -305,6 +326,7 @@ sys.stdout.write("Authorization: Bearer " + text + "\\n")
         "home": home,
         "fakebin": fakebin,
         "bridge_dir": bridge_dir,
+        "bridge_bin": bridge_bin,
         "store_dir": store_dir,
         "messages_db": messages_db,
         "env_file": env_file,
@@ -453,7 +475,7 @@ class PairPhoneLinkTest(unittest.TestCase):
                 self.assertEqual(len(agent.requests), 1)
                 self.assertTrue(fx["launchd_state"].exists())
 
-    def test_already_expired_bridge_does_not_deliver_code(self) -> None:
+    def test_expired_bridge_with_delayed_cleanup_does_not_deliver_code(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             with StubAgentBridge() as agent:
@@ -462,6 +484,7 @@ class PairPhoneLinkTest(unittest.TestCase):
                     agent_port=agent.port,
                     bridge_outcome="expired",
                     bridge_exit=1,
+                    bridge_cleanup_delay=0.35,
                 )
                 proc = run_runner(fx, agent.url)
 
@@ -471,35 +494,59 @@ class PairPhoneLinkTest(unittest.TestCase):
                 self.assertEqual(len(agent.requests), 0)
                 self.assertTrue(fx["launchd_state"].exists())
 
-    def test_label_recount_detects_changed_sender_and_is_from_me_after_paired(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            sent_marker = root / "sent.marker"
+    def test_label_recount_detects_changed_sender_and_is_from_me_after_paired_and_expired(self) -> None:
+        for outcome, exit_code in (("paired", 0), ("expired", 1)):
+            with self.subTest(outcome=outcome):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = pathlib.Path(tmp)
+                    sent_marker = root / "sent.marker"
 
-            def on_send(_req: dict) -> None:
-                sent_marker.write_text("ok\n", encoding="utf-8")
+                    def on_send(_req: dict, marker: pathlib.Path = sent_marker) -> None:
+                        marker.write_text("ok\n", encoding="utf-8")
 
-            with StubAgentBridge(on_request=on_send) as agent:
-                fx = make_fixture(
-                    root,
-                    agent_port=agent.port,
-                    bridge_outcome="paired",
-                    bridge_exit=0,
-                    bridge_wait_for_file=sent_marker,
-                    mutate_db_on_kickstart=True,
-                )
-                proc = run_runner(fx, agent.url)
+                    with StubAgentBridge(on_request=on_send) as agent:
+                        fx = make_fixture(
+                            root,
+                            agent_port=agent.port,
+                            bridge_outcome=outcome,
+                            bridge_exit=exit_code,
+                            bridge_wait_for_file=sent_marker,
+                            mutate_db_on_kickstart=True,
+                        )
+                        proc = run_runner(fx, agent.url)
 
-                self.assertEqual(proc.returncode, 2)
-                self.assertEqual(proc.stdout, "")
-                self.assertIn("changed_sender=1", proc.stderr)
-                self.assertIn("changed_is_from_me=1", proc.stderr)
+                        self.assertEqual(proc.returncode, 2)
+                        self.assertEqual(proc.stdout, "")
+                        self.assertIn("changed_sender=1", proc.stderr)
+                        self.assertIn("changed_is_from_me=1", proc.stderr)
 
-    def test_recount_standalone_mode_reports_clean_and_drifted_labels(self) -> None:
+    def test_recount_standalone_mode_reports_clean_drifted_and_refuses_bad_backups(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             with StubAgentBridge() as agent:
                 fx = make_fixture(root, agent_port=agent.port)
+
+                # No backups exist yet -> fail closed.
+                no_bak = run_runner(fx, agent.url, extra_args=["--recount"])
+                self.assertEqual(no_bak.returncode, 2)
+                self.assertEqual(no_bak.stdout, "")
+                self.assertIn("no prerelink backup", no_bak.stderr)
+
+                # Explicit missing backup -> fail closed.
+                missing = run_runner(fx, agent.url, extra_args=["--recount", str(root / "missing.db")])
+                self.assertEqual(missing.returncode, 2)
+                self.assertEqual(missing.stdout, "")
+                self.assertIn("backup database not found", missing.stderr)
+
+                # Corrupt backup file -> fail closed.
+                corrupt = fx["store_dir"] / "corrupt.bak"
+                corrupt.write_bytes(b"not sqlite")
+                bad = run_runner(fx, agent.url, extra_args=["--recount", str(corrupt)])
+                self.assertEqual(bad.returncode, 2)
+                self.assertEqual(bad.stdout, "")
+                self.assertIn("label recount failed", bad.stderr)
+
+                # Clean backup -> exit 0; drifted DB -> exit 1.
                 backup = fx["store_dir"] / "messages.db.bak-20261228T1230Z-prerelink"
                 src = sqlite3.connect(str(fx["messages_db"]))
                 dst = sqlite3.connect(str(backup))
@@ -526,24 +573,30 @@ class PairPhoneLinkTest(unittest.TestCase):
                 self.assertEqual(len(agent.requests), 0)
 
     def test_delivery_failure_terminates_bridge_restarts_service_and_redacts_secrets(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            with StubAgentBridge(status=500, body={"success": False}) as agent:
-                fx = make_fixture(
-                    root,
-                    agent_port=agent.port,
-                    bridge_delay_after_code=10.0,
-                )
-                proc = run_runner(fx, agent.url)
+        cases = [
+            ("http_500", 500, {"success": False}, "HTTP 500"),
+            ("unconfirmed_200", 200, {"success": False}, "did not confirm delivery"),
+        ]
+        for name, status, body, needle in cases:
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = pathlib.Path(tmp)
+                    with StubAgentBridge(status=status, body=body) as agent:
+                        fx = make_fixture(
+                            root,
+                            agent_port=agent.port,
+                            bridge_delay_after_code=10.0,
+                        )
+                        proc = run_runner(fx, agent.url)
 
-                self.assertEqual(proc.returncode, 2)
-                self.assertEqual(proc.stdout, "")
-                self.assertIn("HTTP 500", proc.stderr)
-                events = fx["timeline_log"].read_text(encoding="utf-8").splitlines()
-                self.assertIn("bridge terminated", events)
-                self.assertTrue(fx["launchd_state"].exists())
-                for secret in (FAKE_CODE, FAKE_PHONE, FAKE_JID, FAKE_TOKEN):
-                    self.assertNotIn(secret, proc.stderr)
+                        self.assertEqual(proc.returncode, 2)
+                        self.assertEqual(proc.stdout, "")
+                        self.assertIn(needle, proc.stderr)
+                        events = fx["timeline_log"].read_text(encoding="utf-8").splitlines()
+                        self.assertIn("bridge terminated", events)
+                        self.assertTrue(fx["launchd_state"].exists())
+                        for secret in (FAKE_CODE, FAKE_PHONE, FAKE_JID, FAKE_TOKEN):
+                            self.assertNotIn(secret, proc.stderr)
 
     def test_bridge_exit_without_code_surfaces_bridge_stderr_does_not_send_and_restarts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -565,20 +618,92 @@ class PairPhoneLinkTest(unittest.TestCase):
                 self.assertEqual(len(agent.requests), 0)
                 self.assertTrue(fx["launchd_state"].exists())
 
-    def test_launchctl_print_probe_error_refuses_without_stopping_or_sending(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            with StubAgentBridge() as agent:
-                fx = make_fixture(root, agent_port=agent.port, launchctl_print_exit=5)
-                proc = run_runner(fx, agent.url)
+    def test_launchctl_guard_errors_refuse_and_restart_failure_exits_2(self) -> None:
+        with self.subTest("print_probe_error"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                with StubAgentBridge() as agent:
+                    fx = make_fixture(root, agent_port=agent.port, launchctl_print_exit=5)
+                    proc = run_runner(fx, agent.url)
 
-                self.assertEqual(proc.returncode, 2)
-                self.assertEqual(proc.stdout, "")
-                self.assertIn("exit 5", proc.stderr)
-                self.assertEqual(len(agent.requests), 0)
-                self.assertFalse(fx["bridge_record"].exists())
-                events = fx["timeline_log"].read_text(encoding="utf-8").splitlines()
-                self.assertFalse(any("bootout" in line for line in events))
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertIn("exit 5", proc.stderr)
+                    self.assertEqual(len(agent.requests), 0)
+                    self.assertFalse(fx["bridge_record"].exists())
+                    events = fx["timeline_log"].read_text(encoding="utf-8").splitlines()
+                    self.assertFalse(any("bootout" in line for line in events))
+
+        with self.subTest("bootout_error"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                with StubAgentBridge() as agent:
+                    fx = make_fixture(root, agent_port=agent.port, launchctl_bootout_exit=5)
+                    proc = run_runner(fx, agent.url)
+
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertIn("bootout", proc.stderr)
+                    self.assertEqual(len(agent.requests), 0)
+                    self.assertFalse(fx["bridge_record"].exists())
+
+        with self.subTest("kickstart_failure_on_restart"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                sent_marker = root / "sent.marker"
+
+                def on_send(_req: dict) -> None:
+                    sent_marker.write_text("ok\n", encoding="utf-8")
+
+                with StubAgentBridge(on_request=on_send) as agent:
+                    fx = make_fixture(
+                        root,
+                        agent_port=agent.port,
+                        bridge_wait_for_file=sent_marker,
+                        launchctl_kickstart_exit=1,
+                    )
+                    proc = run_runner(fx, agent.url)
+
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertIn("kickstart", proc.stderr)
+
+    def test_auth_helper_malformed_and_missing_refusals(self) -> None:
+        with self.subTest("malformed_header"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                with StubAgentBridge() as agent:
+                    fx = make_fixture(root, agent_port=agent.port)
+                    bad_helper = root / "bad_auth.py"
+                    bad_helper.write_text(f"#!{sys.executable}\nprint('not-a-header')\n", encoding="utf-8")
+                    proc = run_runner(
+                        fx,
+                        agent.url,
+                        extra_args=["--auth-helper", str(bad_helper)],
+                        use_real_auth_helper=False,
+                    )
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertIn("unexpected Authorization header", proc.stderr)
+                    self.assertFalse(fx["timeline_log"].exists())
+                    self.assertEqual(len(agent.requests), 0)
+
+        with self.subTest("missing_explicit_helper"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                with StubAgentBridge() as agent:
+                    fx = make_fixture(root, agent_port=agent.port)
+                    proc = run_runner(
+                        fx,
+                        agent.url,
+                        extra_args=["--auth-helper", str(root / "no_such_helper.py")],
+                        use_real_auth_helper=False,
+                    )
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertIn("auth helper not found", proc.stderr)
+                    self.assertFalse(fx["timeline_log"].exists())
+                    self.assertEqual(len(agent.requests), 0)
 
     def test_sigterm_during_stop_still_restarts_launchd_service(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -602,16 +727,22 @@ class PairPhoneLinkTest(unittest.TestCase):
 
     def test_preflight_failures_never_stop_launchd_or_send(self) -> None:
         cases = [
-            ("missing_john_jid", {"env_content": "OTHER=1\n"}),
-            ("lid_jid_rejected", {"env_content": "JOHN_JID=999888777666@lid\n"}),
-            ("empty_token_file", {"token_value": "   "}),
+            ("missing_john_jid", {"env_content": "OTHER=1\n"}, None),
+            ("lid_jid_rejected", {"env_content": "JOHN_JID=999888777666@lid\n"}, None),
+            ("leading_zero_phone", {"env_content": "JOHN_JID=07700900123@s.whatsapp.net\n"}, None),
+            ("empty_token_file", {"token_value": "   "}, None),
+            ("missing_env_file", {}, lambda fx: fx["env_file"].unlink()),
+            ("missing_plist", {}, lambda fx: fx["personal_plist"].unlink()),
+            ("non_executable_bridge", {}, lambda fx: fx["bridge_bin"].chmod(0o644)),
         ]
-        for name, fx_kwargs in cases:
+        for name, fx_kwargs, mutate in cases:
             with self.subTest(name=name):
                 with tempfile.TemporaryDirectory() as tmp:
                     root = pathlib.Path(tmp)
                     with StubAgentBridge() as agent:
                         fx = make_fixture(root, agent_port=agent.port, **fx_kwargs)
+                        if mutate is not None:
+                            mutate(fx)
                         proc = run_runner(fx, agent.url)
 
                         self.assertEqual(proc.returncode, 2)
@@ -621,6 +752,7 @@ class PairPhoneLinkTest(unittest.TestCase):
                         self.assertFalse(fx["timeline_log"].exists())
                         self.assertTrue(fx["launchd_state"].exists())
                         self.assertNotIn("999888777666", proc.stderr)
+                        self.assertNotIn("07700900123", proc.stderr)
 
     def test_corrupted_messages_db_fails_before_stopping_launchd_and_removes_partial_backup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
