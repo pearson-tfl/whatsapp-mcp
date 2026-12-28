@@ -568,6 +568,21 @@ message DBs, media, and `.bridge-token`. Logs are left in
 | Flag                  | Default | Description                                                                                                                                                                                                                                                       |
 | --------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--full-history-pair` | `false` | Request full history at pair time. Only takes effect on a fresh pair (no existing `whatsapp.db`); no-op for already-paired sessions. The phone ultimately decides the actual history window sent — see [Requesting full history](#requesting-full-history) below. |
+| `--pair-phone-once`   | `false` | Opt-in one-shot phone pairing-code mode. Reads one international phone number (or `<digits>@s.whatsapp.net`) from stdin, requests a single 8-character code via `PairPhone`, writes it only to `--pair-code-fd`, suppresses bridge logs, and exits printing only `paired` (exit 0) or `expired` (exit 1). Default QR behavior is unchanged when omitted. |
+| `--pair-code-fd`      | `-1`    | File descriptor (`>= 3`) receiving the single pairing code line in `--pair-phone-once` mode. Values `<= 2` are rejected so the code can never be written to stdout or stderr. |
+
+### One-shot pairing-code relink (macOS LaunchAgent runner)
+
+When linking a logged-out personal bridge without scanning a QR code on screen, `scripts/pair-phone-link.py` drives `--pair-phone-once`:
+
+1. Takes a dated SQLite online backup (`store/messages.db.bak-<UTC yyyymmddThhmmZ>-prerelink`, mode `0600`, `PRAGMA integrity_check`).
+2. Stops `com.whatsapp-bridge` via `launchctl bootout`.
+3. Reads `JOHN_JID` from `~/Code/andrew-pain-workspace/ops/local.env` (never printed or passed in argv), runs the bridge in `--pair-phone-once` mode with a dedicated pipe FD, and delivers the single code once to John's direct chat through the agent bridge (`http://localhost:8788/api/send`, bearer token resolved via `WHATSAPP_BRIDGE_TOKEN`, `WHATSAPP_BRIDGE_STORE_DIR`, LaunchAgent plist port match, or `~/.local/share/whatsapp-bridge-claude/store/.bridge-token`).
+4. Restarts `com.whatsapp-bridge` unconditionally and prints only `paired` (exit 0) or `expired` (exit 1). If the code expires (~160 s), it stops without requesting a second code; QR linking remains available as fallback.
+
+```bash
+python3 scripts/pair-phone-link.py
+```
 
 ### Requesting full history
 
