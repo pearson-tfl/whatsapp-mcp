@@ -52,7 +52,7 @@ jobs:
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.7.1
+          version: v2.16.0
           working-directory: whatsapp-bridge
 
   go-build:
@@ -67,6 +67,10 @@ jobs:
         run: |
           cd whatsapp-bridge
           go build -v ./...
+      - name: Test
+        run: |
+          cd whatsapp-bridge
+          go test -count=1 -race ./...
 
   python-test:
     name: Python Tests
@@ -83,3 +87,5 @@ jobs:
         run: |
           cd whatsapp-mcp-server
           uv run pytest -v
+      - name: Run relink runner tests
+        run: python3 -m unittest -v scripts/tests/test_pair_phone_link.py

@@ -47,6 +47,10 @@ var forwardSelfMessages = getEnvBool("FORWARD_SELF", true)
 // near NewClient for the full rationale and caveats.
 var fullHistoryPairFlag = flag.Bool("full-history-pair", false,
 	"Request full history at pair time (only effective when re-pairing; no-op for existing sessions)")
+var pairPhoneOnceFlag = flag.Bool("pair-phone-once", false,
+	"One-shot phone pairing-code mode: read phone on stdin, write one code to --pair-code-fd, print paired or expired and exit")
+var pairCodeFDFlag = flag.Int("pair-code-fd", -1,
+	"File descriptor (>= 3) that receives the single pairing code in --pair-phone-once mode (stdout/stderr forbidden)")
 
 const whatsmeowDBPath = "store/whatsapp.db"
 
@@ -2096,10 +2100,11 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		}
 
 		// Log based on message type
+		loggedContent := redactPairingCodeForLog(content)
 		if mediaType != "" {
-			fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, content)
+			fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, loggedContent)
 		} else if content != "" {
-			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
+			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, loggedContent)
 		}
 	}
 }
@@ -2841,8 +2846,73 @@ func webhookStartupMessage(forwardSelf bool) string {
 	return "FORWARD_SELF disabled: self messages will NOT be forwarded"
 }
 
+// applyPairDeviceProps configures pair-time DeviceProps options shared by
+// normal startup and --pair-phone-once mode.
+func applyPairDeviceProps(fullHistory bool, deviceName string, logger waLog.Logger) {
+	// Optionally request a full history sync at pair time.
+	//
+	// whatsmeow's default DeviceProps has RequireFullSync=false, which asks the
+	// primary device for "recent" history only (typically ~3 months, decided by
+	// the phone). Setting RequireFullSync=true with a large FullSyncDaysLimit
+	// flips the handshake to request full-history mode. The phone still decides
+	// the actual cap — iPad companion is documented at ~1 year max
+	// (https://wabetainfo.com/...). Only meaningful at pair time: for an
+	// already-paired session (whatsapp.db present), this is a no-op because no
+	// new pair handshake fires.
+	//
+	// Enable by passing --full-history-pair on the command line BEFORE deleting
+	// whatsapp.db and re-scanning the QR code. The flag defaults to false so
+	// normal launchd-managed restarts don't accidentally trigger a huge sync.
+	if fullHistory {
+		store.DeviceProps.RequireFullSync = proto.Bool(true)
+		store.DeviceProps.HistorySyncConfig = &waCompanionReg.DeviceProps_HistorySyncConfig{
+			FullSyncDaysLimit:   proto.Uint32(3650),
+			FullSyncSizeMbLimit: proto.Uint32(102400),
+			StorageQuotaMb:      proto.Uint32(102400),
+		}
+		logger.Infof("--full-history-pair enabled: requesting full history (days=3650, sizeMb=102400)")
+	}
+
+	// Set the linked-device label shown in WhatsApp's "Linked Devices" list.
+	// whatsmeow's built-in default is the literal string "whatsmeow", which is
+	// opaque to end users who then see an unfamiliar name attached to their
+	// account. WHATSAPP_DEVICE_NAME lets an operator show a recognisable label
+	// (e.g. a product or company name) instead. Empty/unset keeps the whatsmeow
+	// default. This only takes effect at pair time — an already-paired session
+	// (whatsapp.db present) keeps the name captured when the QR was scanned; to
+	// change it, re-pair. The platform icon (DeviceProps.PlatformType) is left
+	// at whatsmeow's default on purpose: this is a labelling convenience, not a
+	// way to impersonate an official WhatsApp client.
+	if deviceName != "" {
+		store.DeviceProps.Os = proto.String(deviceName)
+		logger.Infof("Linked-device name set to %q (WHATSAPP_DEVICE_NAME)", deviceName)
+	}
+}
+
 func main() {
 	flag.Parse()
+
+	if err := validatePairPhoneFlags(*pairPhoneOnceFlag, *pairCodeFDFlag); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(2)
+	}
+	if *pairPhoneOnceFlag {
+		applyPairDeviceProps(*fullHistoryPairFlag, resolveDeviceName(), waLog.Noop)
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		rc := executePairPhoneCLI(
+			ctx,
+			*pairCodeFDFlag,
+			os.Stdin,
+			os.Stdout,
+			os.Stderr,
+			func(c context.Context) (pairPhoneClient, func() error, error) {
+				return openWhatsmeowPairClient(c, whatsmeowDBPath, defaultPostPairGrace)
+			},
+			openPairCodeFD,
+		)
+		stop()
+		os.Exit(rc)
+	}
 
 	// Set up logger with DEBUG level for more detailed logging
 	logger := waLog.Stdout("Client", "DEBUG", true)
@@ -2878,44 +2948,12 @@ func main() {
 		}
 	}
 
-	// Optionally request a full history sync at pair time.
-	//
-	// whatsmeow's default DeviceProps has RequireFullSync=false, which asks the
-	// primary device for "recent" history only (typically ~3 months, decided by
-	// the phone). Setting RequireFullSync=true with a large FullSyncDaysLimit
-	// flips the handshake to request full-history mode. The phone still decides
-	// the actual cap — iPad companion is documented at ~1 year max
-	// (https://wabetainfo.com/...). Only meaningful at pair time: for an
-	// already-paired session (whatsapp.db present), this is a no-op because no
-	// new pair handshake fires.
-	//
-	// Enable by passing --full-history-pair on the command line BEFORE deleting
-	// whatsapp.db and re-scanning the QR code. The flag defaults to false so
-	// normal launchd-managed restarts don't accidentally trigger a huge sync.
-	if *fullHistoryPairFlag {
-		store.DeviceProps.RequireFullSync = proto.Bool(true)
-		store.DeviceProps.HistorySyncConfig = &waCompanionReg.DeviceProps_HistorySyncConfig{
-			FullSyncDaysLimit:   proto.Uint32(3650),
-			FullSyncSizeMbLimit: proto.Uint32(102400),
-			StorageQuotaMb:      proto.Uint32(102400),
-		}
-		logger.Infof("--full-history-pair enabled: requesting full history (days=3650, sizeMb=102400)")
-	}
-
-	// Set the linked-device label shown in WhatsApp's "Linked Devices" list.
-	// whatsmeow's built-in default is the literal string "whatsmeow", which is
-	// opaque to end users who then see an unfamiliar name attached to their
-	// account. WHATSAPP_DEVICE_NAME lets an operator show a recognisable label
-	// (e.g. a product or company name) instead. Empty/unset keeps the whatsmeow
-	// default. This only takes effect at pair time — an already-paired session
-	// (whatsapp.db present) keeps the name captured when the QR was scanned; to
-	// change it, re-pair. The platform icon (DeviceProps.PlatformType) is left
-	// at whatsmeow's default on purpose: this is a labelling convenience, not a
-	// way to impersonate an official WhatsApp client.
-	if name := resolveDeviceName(); name != "" {
-		store.DeviceProps.Os = proto.String(name)
-		logger.Infof("Linked-device name set to %q (WHATSAPP_DEVICE_NAME)", name)
-	}
+	// Optionally request full history and/or set the linked-device label
+	// (WHATSAPP_DEVICE_NAME) at pair time. Both only take effect on a fresh
+	// pair (whatsapp.db absent or cleared) and are no-ops for existing
+	// sessions. The platform icon (DeviceProps.PlatformType) is left at
+	// whatsmeow's default on purpose.
+	applyPairDeviceProps(*fullHistoryPairFlag, resolveDeviceName(), logger)
 
 	// Create client instance
 	client := whatsmeow.NewClient(deviceStore, logger)
@@ -3568,7 +3606,8 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				}
 
 				// Log the message content for debugging
-				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
+				loggedContent := redactPairingCodeForLog(content)
+				logger.Infof("Message content: %v, Media Type: %v", loggedContent, mediaType)
 
 				// Skip messages with no content and no media
 				if content == "" && mediaType == "" {
@@ -3641,10 +3680,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					// Log successful message storage
 					if mediaType != "" {
 						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",
-							msgTimestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, filename, content)
+							msgTimestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, filename, loggedContent)
 					} else {
 						logger.Infof("Stored message: [%s] %s -> %s: %s",
-							msgTimestamp.Format("2006-01-02 15:04:05"), sender, chatJID, content)
+							msgTimestamp.Format("2006-01-02 15:04:05"), sender, chatJID, loggedContent)
 					}
 				}
 			}
