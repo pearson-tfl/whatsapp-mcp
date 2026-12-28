@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "whatsapp-mcp-server"
 version = "0.6.0"
@@ -38,8 +42,11 @@ Homepage = "https://github.com/verygoodplugins/whatsapp-mcp"
 Repository = "https://github.com/verygoodplugins/whatsapp-mcp"
 Issues = "https://github.com/verygoodplugins/whatsapp-mcp/issues"
 
+[project.scripts]
+whatsapp-read-chat = "read_chat:main"
+
 [tool.setuptools]
-py-modules = ["main", "whatsapp", "audio", "mcp_config", "parent_watchdog"]
+py-modules = ["main", "whatsapp", "audio", "mcp_config", "parent_watchdog", "read_chat"]
 
 [tool.mcp]
 name = "io.github.verygoodplugins/whatsapp-mcp"

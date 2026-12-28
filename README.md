@@ -3,7 +3,7 @@
 [![CI](https://github.com/verygoodplugins/whatsapp-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/verygoodplugins/whatsapp-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![Go 1.25+](https://img.shields.io/badge/go-1.25+-00ADD8.svg)](https://go.dev/)
+[![Go 1.26+](https://img.shields.io/badge/go-1.26+-00ADD8.svg)](https://go.dev/)
 
 A Model Context Protocol (MCP) server for WhatsApp, enabling Claude to read and send WhatsApp messages.
 
@@ -32,7 +32,7 @@ A Model Context Protocol (MCP) server for WhatsApp, enabling Claude to read and 
 
 ### Prerequisites
 
-- Go 1.25+
+- Go 1.26+
 - Python 3.11+
 - [uv](https://docs.astral.sh/uv/) package manager
 - Claude Desktop or Cursor
@@ -164,11 +164,13 @@ Resolve a WhatsApp contact name from a phone number, LID, or full JID.
 
 #### `list_messages`
 
-Get messages with filters, date ranges, and sorting.
+Get messages from **one chat**, with optional content filter, date ranges, and sorting.
+`chat_jid` is required. A content `query` without a chat JID is refused and returns no message bodies.
 
 **Parameters:**
 
-- `chat_jid` (optional): Filter by specific chat JID
+- `chat_jid` (required): Chat JID to read
+- `query` (optional): Search term applied only within that chat
 - `limit` (optional): Number of messages (default 50, max 500)
 - `before_date` (optional): Messages before this date (YYYY-MM-DD)
 - `after_date` (optional): Messages after this date (YYYY-MM-DD)
@@ -176,9 +178,16 @@ Get messages with filters, date ranges, and sorting.
 
 **Natural Language Examples:**
 
-- "Show me the last 100 messages from today"
-- "Get messages from the family group chat"
-- "Find messages from last week"
+- "Get the last 50 messages in this group chat"
+- "Search this chat for messages about the meeting"
+
+#### `whatsapp-read-chat` (CLI helper)
+
+Per-chat read that reuses the server's `list_messages` query. Required `--chat-jid`, optional `--query`, hard caps of 50 rows and 32768 stdout JSON bytes (including the trailing newline). `--offset N` reads further back in the same chat, newest first: pass each reply's `meta.next_offset` to get the next capped page with no gaps. A single message larger than the byte cap is skipped and counted in `meta.skipped_oversized`. No store-dump mode.
+
+```bash
+uv run whatsapp-read-chat --chat-jid '12025551234@s.whatsapp.net' --query 'meeting'
+```
 
 #### `send_message`
 
@@ -301,8 +310,8 @@ All chat tools (`list_chats`, `get_chat`, `get_direct_chat_by_contact`,
   "name": "Alice",
   "is_group": false,
   "last_message_time": "2024-01-15T10:30:00+00:00",
-  "last_message": "hello world",       // null when include_last_message=false
-  "last_sender": "1234567890",         // null when include_last_message=false
+  "last_message": "hello world",       // always null for list_chats, get_contact_chats, and get_direct_chat_by_contact; else null when include_last_message=false
+  "last_sender": "1234567890",         // null when include_last_message=false; always null for get_contact_chats
   "last_is_from_me": false,
   "last_read_time": "2024-01-15T09:00:00+00:00", // how far the chat is read
   "unread": true                       // last message is inbound and unread
@@ -330,7 +339,7 @@ Caveats:
 
 #### `list_chats`
 
-List all chats with metadata.
+List chats with metadata only (jid, name, timestamps, last_sender). Does not return last-message bodies.
 
 **Parameters:**
 
@@ -354,7 +363,7 @@ Find a direct message chat with a contact.
 
 #### `get_contact_chats`
 
-List all chats involving a specific contact.
+List all chats involving a specific contact. Does not return last-message bodies.
 
 **Parameters:**
 
@@ -362,11 +371,11 @@ List all chats involving a specific contact.
 
 #### `get_last_interaction`
 
-Get the last message exchanged with a contact.
+Get the last message in one chat.
 
 **Parameters:**
 
-- `phone` (required): Phone number of the contact
+- `jid` (required): Chat JID to read
 
 #### `get_message_context`
 
@@ -585,6 +594,7 @@ Caveats:
 - **The phone decides the actual cap.** The flag requests up to 10 years / 100 GB, but WhatsApp's iOS primary device enforces its own retention policy. iPad companion is documented at ~1 year max; other linked devices appear to follow similar logic.
 - **Only effective on a fresh pair.** With `whatsapp.db` already present, no new pair handshake fires and the flag is a no-op.
 - **Messages the phone has deleted are not recoverable** — auto-expire, low-storage cleanup, and manual delete all leave no trace for the phone to share.
+- **Existing sender labels are preserved across history sync.** When pair-time or on-demand history sync replays a message already stored in `messages.db`, the bridge keeps the stored `sender` and `is_from_me` values (live message handling still upserts them as before). This prevents a relink with an empty LID map from rewriting previously recorded senders.
 
 ### Requesting history for a single chat (on-demand)
 

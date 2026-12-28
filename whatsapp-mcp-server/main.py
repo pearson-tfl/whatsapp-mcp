@@ -177,16 +177,17 @@ def list_messages(
     context_after: int = 1,
     sort_by: str = "newest",
 ) -> list[dict[str, Any]]:
-    """Get WhatsApp messages matching specified criteria with optional context.
+    """Get WhatsApp messages from one chat, with optional content filter and context.
 
     Each message includes sender_display showing "Name (phone)" for easy identification.
+    chat_jid is required; a content query without it is refused and returns no bodies.
 
     Args:
         after: ISO-8601 date string (e.g., "2026-01-01" or "2026-01-01T09:00:00")
         before: ISO-8601 date string (e.g., "2026-01-09" or "2026-01-09T18:00:00")
         sender_phone_number: Phone number to filter by sender (e.g., "12025551234")
-        chat_jid: Chat JID to filter by (e.g., "12025551234@s.whatsapp.net" or group JID)
-        query: Search term to filter messages by content
+        chat_jid: Chat JID to read (e.g., "12025551234@s.whatsapp.net" or group JID). Required.
+        query: Search term to filter messages by content within that chat
         limit: Max messages to return (default 50, max 500)
         page: Page number for pagination (default 0)
         include_context: Include surrounding messages for context (default True)
@@ -226,12 +227,12 @@ def list_chats(
         query: Search term to filter chats by name or JID
         limit: Max chats to return (default 50, max 200)
         page: Page number for pagination (default 0)
-        include_last_message: Include the last message in each chat (default True)
+        include_last_message: Include last_sender (default True). last_message is always null.
         sort_by: "last_active" (default, most recent first) or "name" (alphabetical)
 
     Returns:
-        Chat dictionaries with jid, name, is_group, last_message_time, last_message,
-        last_sender, last_is_from_me, last_read_time and unread. `last_read_time` is
+        Chat dictionaries with jid, name, is_group, last_message_time, last_message
+        (always null), last_sender, last_is_from_me, last_read_time and unread. `last_read_time` is
         how far the chat has been read on any device (null if never reported); `unread`
         is true when the last message is inbound and newer than that marker, so chats
         already read on the phone are not reported as unread.
@@ -285,10 +286,10 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> list[dict[str
 
 @mcp.tool()
 def get_last_interaction(jid: str) -> dict[str, Any]:
-    """Get most recent WhatsApp message involving the contact.
+    """Get most recent WhatsApp message in one chat.
 
     Args:
-        jid: The JID of the contact to search for
+        jid: Chat JID to read (required; body-returning reads are per-chat)
 
     Returns:
         Message dictionary with id, timestamp, sender, content, etc. or empty dict if not found.
@@ -298,15 +299,18 @@ def get_last_interaction(jid: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def get_message_context(message_id: str, before: int = 5, after: int = 5) -> dict[str, Any]:
-    """Get context around a specific WhatsApp message.
+def get_message_context(
+    message_id: str, chat_jid: str | None = None, before: int = 5, after: int = 5
+) -> dict[str, Any]:
+    """Get context around a specific WhatsApp message in one chat.
 
     Args:
         message_id: The ID of the message to get context for
+        chat_jid: Chat JID that contains the message (required)
         before: Number of messages to include before the target message (default 5)
         after: Number of messages to include after the target message (default 5)
     """
-    context = whatsapp_get_message_context(message_id, before, after)
+    context = whatsapp_get_message_context(message_id, chat_jid, before, after)
     return {
         "message": msg_to_dict(context.message),
         "before": [msg_to_dict(message) for message in context.before],

@@ -36,14 +36,14 @@ def test_get_message_context_serializes_dataclass(monkeypatch):
     monkeypatch.setattr(
         main,
         "whatsapp_get_message_context",
-        lambda message_id, before_count, after_count: MessageContext(
+        lambda message_id, chat_jid, before_count, after_count: MessageContext(
             message=target,
             before=[before],
             after=[after],
         ),
     )
 
-    result = main.get_message_context("target", before=1, after=1)
+    result = main.get_message_context("target", "12025550100@s.whatsapp.net", before=1, after=1)
 
     assert result["message"]["id"] == "target"
     assert result["before"][0]["id"] == "before"
