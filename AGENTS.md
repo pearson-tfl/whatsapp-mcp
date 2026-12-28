@@ -78,9 +78,9 @@ Every PR runs (see `.github/workflows/`). Not every job is blocking today:
 **Blocking — must be green to merge:**
 
 - `Python Lint` (`ruff check` + `ruff format --check`)
-- `Python Tests` (`pytest`)
+- `Python Tests` (`pytest`, and `unittest` for `scripts/tests/`)
 - `Go Lint` (`golangci-lint`)
-- `Go Build`
+- `Go Build` (`go build` and `go test -race`)
 - `Version Consistency` (Python pkg version vs `.release-please-manifest.json`)
 - `CodeQL Analysis (Python | Go)`
 

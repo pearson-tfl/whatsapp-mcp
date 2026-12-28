@@ -864,3 +864,68 @@ func TestHandleHistorySyncAndHandleMessageRedactPairingCodeFromLogs(t *testing.T
 		}
 	})
 }
+
+// One run asks for and hands over at most one code, and says paired only when
+// WhatsApp reported success, in every order the login events can arrive.
+func TestRunPairPhoneOnceIssuesAtMostOneCodeInEveryEventOrder(t *testing.T) {
+	const maxEvents = 6
+	kinds := []struct {
+		name string
+		item whatsmeow.QRChannelItem
+	}{
+		{"code", whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "qr"}},
+		{"success", whatsmeow.QRChannelSuccess},
+		{"timeout", whatsmeow.QRChannelTimeout},
+		{"error", whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventError, Error: fmt.Errorf("refused")}},
+		{"unexpected", whatsmeow.QRChannelScannedWithoutMultidevice},
+	}
+
+	var check func(order []int)
+	check = func(order []int) {
+		ending, wantCodes := "closed", 0
+		names := make([]string, 0, len(order))
+		qrCh := make(chan whatsmeow.QRChannelItem, len(order))
+		for _, k := range order {
+			names = append(names, kinds[k].name)
+			qrCh <- kinds[k].item
+			if ending != "closed" {
+				continue
+			}
+			if kinds[k].name == "code" {
+				wantCodes = 1
+			} else {
+				ending = kinds[k].name
+			}
+		}
+		close(qrCh)
+
+		wantOutcome := pairOutcome("")
+		switch {
+		case ending == "success":
+			wantOutcome = "paired"
+		case wantCodes == 1 && (ending == "timeout" || ending == "closed"):
+			wantOutcome = "expired"
+		}
+
+		fake := &fakePairClient{qrChan: qrCh, pairCode: "ABCD-1234"}
+		sink := &recordingWriteCloser{}
+		outcome, err := runPairPhoneOnce(context.Background(), fake, "447700900123", sink, time.Minute)
+		if fake.pairCalls != wantCodes {
+			t.Fatalf("%v: asked for %d codes, want %d", names, fake.pairCalls, wantCodes)
+		}
+		if got := strings.Count(sink.buf.String(), "ABCD-1234"); got != wantCodes {
+			t.Fatalf("%v: handed over %d codes, want %d", names, got, wantCodes)
+		}
+		if outcome != wantOutcome || (err == nil) != (wantOutcome != "") {
+			t.Fatalf("%v: outcome = %q, err = %v, want outcome %q", names, outcome, err, wantOutcome)
+		}
+
+		if len(order) == maxEvents {
+			return
+		}
+		for k := range kinds {
+			check(append(order[:len(order):len(order)], k))
+		}
+	}
+	check(nil)
+}
