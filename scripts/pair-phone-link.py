@@ -9,7 +9,7 @@ Steps on "go":
      stdin and receiving one pairing code on a dedicated pipe FD (>= 3).
   4. While the bridge is still live, deliver that single code once to John's
      direct chat through the agent bridge (default: http://localhost:8788/api/send,
-     bearer token via Agent-Harness-Reconfig wa_bridge_auth.py), including phone
+     bearer token via --auth-helper or WHATSAPP_BRIDGE_TOKEN), including phone
      steps and expiry clock time.
   5. Wait for the bridge to finish, restart com.whatsapp-bridge unconditionally,
      recount stored sender/is_from_me labels against the backup, and print
@@ -40,9 +40,6 @@ from collections.abc import Callable
 
 DEFAULT_LABEL = "com.whatsapp-bridge"
 DEFAULT_AGENT_URL = "http://localhost:8788"
-DEFAULT_ENV_FILE = pathlib.Path("Code/andrew-pain-workspace/ops/local.env")
-DEFAULT_AUTH_HELPER = pathlib.Path("Code/Agent-Harness-Reconfig/ops/signal-pm/whatsapp-poll/wa_bridge_auth.py")
-DEFAULT_BRIDGE_DIR = pathlib.Path("firstmate-homes/ahr/projects/whatsapp-mcp/whatsapp-bridge")
 PAIR_WINDOW_SECONDS = 160
 CODE_WAIT_TIMEOUT_SECONDS = 30.0
 BRIDGE_LIVENESS_WAIT_SECONDS = 0.05
@@ -89,52 +86,48 @@ def _plist_program(plist_data: dict) -> str | None:
     return None
 
 
-def resolve_auth_header(
-    url: str,
-    auth_helper: pathlib.Path,
-    *,
-    explicit_helper: bool,
-) -> tuple[str | None, str]:
-    """Resolve the agent bridge Authorization header via wa_bridge_auth.py.
+def resolve_auth_header(url: str, auth_helper: pathlib.Path | None) -> tuple[str | None, str]:
+    """Resolve the agent bridge Authorization header.
 
-    Falls back to WHATSAPP_BRIDGE_TOKEN only when the default auth helper path
-    does not exist (standalone checkout without Agent-Harness-Reconfig).
+    The helper is run as `<helper> header <url>` and prints one Authorization
+    header line, or nothing when that bridge has no token. Without a helper the
+    token comes from WHATSAPP_BRIDGE_TOKEN, and having neither is refused here:
+    found out at delivery, it would cost the one code the login window allows.
     """
-    if auth_helper.is_file():
-        try:
-            res = subprocess.run(
-                [sys.executable, str(auth_helper), "header", url],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise RunnerError(f"auth helper failed to run: {type(exc).__name__}") from exc
-        if res.returncode != 0:
-            detail = (res.stderr or res.stdout).strip()
-            raise RunnerError(f"auth helper failed: {detail or f'exit {res.returncode}'}")
-        line = res.stdout.strip()
-        if not line:
-            return None, ""
-        key, sep, value = line.partition(":")
-        header_val = value.strip()
-        if not sep or key.strip().lower() != "authorization" or not header_val:
-            raise RunnerError("auth helper returned an unexpected Authorization header")
-        token = header_val[len("Bearer ") :].strip() if header_val.startswith("Bearer ") else header_val
-        return header_val, token
-
-    if explicit_helper:
-        raise RunnerError(f"auth helper not found: {auth_helper}")
-
-    env_token = (os.environ.get("WHATSAPP_BRIDGE_TOKEN") or "").strip()
-    if env_token:
+    if auth_helper is None:
+        env_token = (os.environ.get("WHATSAPP_BRIDGE_TOKEN") or "").strip()
+        if not env_token:
+            raise RunnerError("no agent bridge token: pass --auth-helper or set WHATSAPP_BRIDGE_TOKEN")
         return f"Bearer {env_token}", env_token
-    return None, ""
+
+    if not auth_helper.is_file():
+        raise RunnerError(f"auth helper not found: {auth_helper}")
+    try:
+        res = subprocess.run(
+            [sys.executable, str(auth_helper), "header", url],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RunnerError(f"auth helper failed to run: {type(exc).__name__}") from exc
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        raise RunnerError(f"auth helper failed: {detail or f'exit {res.returncode}'}")
+    line = res.stdout.strip()
+    if not line:
+        return None, ""
+    key, sep, value = line.partition(":")
+    header_val = value.strip()
+    if not sep or key.strip().lower() != "authorization" or not header_val:
+        raise RunnerError("auth helper returned an unexpected Authorization header")
+    token = header_val[len("Bearer ") :].strip() if header_val.startswith("Bearer ") else header_val
+    return header_val, token
 
 
 def read_john_jid(env_file: pathlib.Path) -> tuple[str, str]:
-    """Read JOHN_JID from local.env and return (recipient_jid, phone_digits)."""
+    """Read JOHN_JID from env_file and return (recipient_jid, phone_digits)."""
     try:
         lines = env_file.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
@@ -473,11 +466,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--env-file",
-        help="Path to local.env containing JOHN_JID (default: ~/Code/andrew-pain-workspace/ops/local.env)",
+        help="Path to the KEY=value file containing JOHN_JID (required unless --recount)",
     )
     parser.add_argument(
         "--auth-helper",
-        help="Path to wa_bridge_auth.py (default: ~/Code/Agent-Harness-Reconfig/ops/signal-pm/whatsapp-poll/wa_bridge_auth.py)",
+        help="Script that prints the agent bridge's Authorization header (default: use WHATSAPP_BRIDGE_TOKEN)",
     )
     parser.add_argument(
         "--launchd-label",
@@ -490,7 +483,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--bridge-dir",
-        help="Personal bridge working directory containing store/ (default: from plist or fallback)",
+        help="Personal bridge working directory containing store/ (default: from plist)",
     )
     parser.add_argument(
         "--bridge-bin",
@@ -512,14 +505,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         metavar="BACKUP_PATH",
         help="Recount stored sender and is_from_me labels against BACKUP_PATH (or latest prerelink backup) and exit",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.recount is None and not args.env_file:
+        parser.error("--env-file is required unless --recount is given")
+    return args
 
 
 def resolve_paths(
     args: argparse.Namespace, home: pathlib.Path
-) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path, dict]:
-    env_file = pathlib.Path(args.env_file).expanduser() if args.env_file else home / DEFAULT_ENV_FILE
-    auth_helper = pathlib.Path(args.auth_helper).expanduser() if args.auth_helper else home / DEFAULT_AUTH_HELPER
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path, dict]:
     plist_path = (
         pathlib.Path(args.launchd_plist).expanduser()
         if args.launchd_plist
@@ -535,7 +529,7 @@ def resolve_paths(
     elif plist_program:
         bridge_dir = pathlib.Path(plist_program).expanduser().parent
     else:
-        bridge_dir = home / DEFAULT_BRIDGE_DIR
+        raise RunnerError(f"cannot tell the bridge directory from {plist_path}; pass --bridge-dir")
 
     if args.bridge_bin:
         bridge_bin = pathlib.Path(args.bridge_bin).expanduser()
@@ -547,7 +541,7 @@ def resolve_paths(
     messages_db = (
         pathlib.Path(args.messages_db).expanduser() if args.messages_db else bridge_dir / "store" / "messages.db"
     )
-    return env_file, auth_helper, plist_path, bridge_dir, bridge_bin, messages_db, plist_data
+    return plist_path, bridge_dir, bridge_bin, messages_db, plist_data
 
 
 def run(argv: list[str]) -> int:
@@ -562,15 +556,7 @@ def run(argv: list[str]) -> int:
         return 2
 
     try:
-        (
-            env_file,
-            auth_helper,
-            plist_path,
-            bridge_dir,
-            bridge_bin,
-            messages_db,
-            plist_data,
-        ) = resolve_paths(args, home)
+        plist_path, bridge_dir, bridge_bin, messages_db, plist_data = resolve_paths(args, home)
 
         if args.recount is not None:
             backup_path = (
@@ -589,13 +575,12 @@ def run(argv: list[str]) -> int:
             )
             return 1 if has_label_drift(counts) else 0
 
-        recipient_jid, phone_digits = read_john_jid(env_file)
+        recipient_jid, phone_digits = read_john_jid(pathlib.Path(args.env_file).expanduser())
         secrets.extend([recipient_jid, phone_digits])
 
         auth_header, token_secret = resolve_auth_header(
             args.agent_bridge_url,
-            auth_helper,
-            explicit_helper=args.auth_helper is not None,
+            pathlib.Path(args.auth_helper).expanduser() if args.auth_helper else None,
         )
         if token_secret:
             secrets.append(token_secret)

@@ -20,9 +20,6 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 RUNNER = REPO_ROOT / "scripts" / "pair-phone-link.py"
-REAL_WA_BRIDGE_AUTH = pathlib.Path(
-    "/Users/johnp/Code/Agent-Harness-Reconfig/ops/signal-pm/whatsapp-poll/wa_bridge_auth.py"
-)
 FAKE_PHONE = "447700900123"
 FAKE_JID = f"{FAKE_PHONE}@s.whatsapp.net"
 FAKE_TOKEN = "agent-secret-token-1234567890"
@@ -116,7 +113,7 @@ def make_fixture(
     agent_dir = home / "bridge-agent"
     agent_store = agent_dir / "store"
     launch_agents = home / "Library" / "LaunchAgents"
-    env_dir = home / "Code" / "andrew-pain-workspace" / "ops"
+    env_dir = home / "config"
     for d in (fakebin, store_dir, agent_store, launch_agents, env_dir):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -306,7 +303,7 @@ sys.exit({bridge_exit!r})
         )
     )
 
-    auth_helper = root / "stub_wa_bridge_auth.py"
+    auth_helper = root / "stub_auth_helper.py"
     auth_helper.write_text(
         f"""#!{sys.executable}
 import pathlib, sys
@@ -315,7 +312,7 @@ if not tok_file.is_file():
     sys.exit(0)
 text = tok_file.read_text(encoding="utf-8").strip()
 if not text:
-    sys.stderr.write("wa_bridge_auth: empty token\\n")
+    sys.stderr.write("auth helper: empty token\\n")
     sys.exit(1)
 sys.stdout.write("Authorization: Bearer " + text + "\\n")
 """,
@@ -344,7 +341,8 @@ def run_runner(
     agent_url: str,
     extra_args: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
-    use_real_auth_helper: bool = True,
+    use_auth_helper: bool = True,
+    use_env_file: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     env = {
         "HOME": str(fixture["home"]),
@@ -359,9 +357,10 @@ def run_runner(
         "--agent-bridge-url",
         agent_url,
     ]
-    if use_real_auth_helper:
-        helper_path = REAL_WA_BRIDGE_AUTH if REAL_WA_BRIDGE_AUTH.is_file() else fixture["auth_helper"]
-        cmd.extend(["--auth-helper", str(helper_path)])
+    if use_env_file:
+        cmd.extend(["--env-file", str(fixture["env_file"])])
+    if use_auth_helper:
+        cmd.extend(["--auth-helper", str(fixture["auth_helper"])])
     if extra_args:
         cmd.extend(extra_args)
     return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
@@ -680,7 +679,7 @@ class PairPhoneLinkTest(unittest.TestCase):
                         fx,
                         agent.url,
                         extra_args=["--auth-helper", str(bad_helper)],
-                        use_real_auth_helper=False,
+                        use_auth_helper=False,
                     )
                     self.assertEqual(proc.returncode, 2)
                     self.assertEqual(proc.stdout, "")
@@ -697,7 +696,7 @@ class PairPhoneLinkTest(unittest.TestCase):
                         fx,
                         agent.url,
                         extra_args=["--auth-helper", str(root / "no_such_helper.py")],
-                        use_real_auth_helper=False,
+                        use_auth_helper=False,
                     )
                     self.assertEqual(proc.returncode, 2)
                     self.assertEqual(proc.stdout, "")
@@ -769,7 +768,7 @@ class PairPhoneLinkTest(unittest.TestCase):
                 backups = list(fx["store_dir"].glob("messages.db.bak-*-prerelink"))
                 self.assertEqual(backups, [])
 
-    def test_env_token_override_and_standalone_fallback(self) -> None:
+    def test_env_token_is_used_without_an_auth_helper(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             sent_marker = root / "sent.marker"
@@ -783,18 +782,42 @@ class PairPhoneLinkTest(unittest.TestCase):
                     agent_port=agent.port,
                     bridge_wait_for_file=sent_marker,
                 )
-                override_token = "env-override-token-999999"
+                env_token = "env-token-999999"
                 proc = run_runner(
                     fx,
                     agent.url,
-                    extra_env={"WHATSAPP_BRIDGE_TOKEN": override_token},
-                    use_real_auth_helper=False,
+                    extra_env={"WHATSAPP_BRIDGE_TOKEN": env_token},
+                    use_auth_helper=False,
                 )
                 self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
                 self.assertEqual(
                     agent.requests[0]["headers"].get("authorization"),
-                    f"Bearer {override_token}",
+                    f"Bearer {env_token}",
                 )
+
+    # The runner carries no path of one computer: what it cannot be told or read
+    # from the plist, it asks for before it stops the bridge.
+    def test_missing_settings_are_refused_before_anything_is_stopped(self) -> None:
+        cases = [
+            ("no_env_file", {"use_env_file": False}, {}, "--env-file is required"),
+            ("no_helper_and_no_token", {"use_auth_helper": False}, {}, "WHATSAPP_BRIDGE_TOKEN"),
+            ("plist_names_no_directory", {}, {"Label": "com.whatsapp-bridge"}, "pass --bridge-dir"),
+        ]
+        for name, runner_kwargs, plist, needle in cases:
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = pathlib.Path(tmp)
+                    with StubAgentBridge() as agent:
+                        fx = make_fixture(root, agent_port=agent.port)
+                        if plist:
+                            fx["personal_plist"].write_bytes(plistlib.dumps(plist))
+                        proc = run_runner(fx, agent.url, **runner_kwargs)
+
+                        self.assertEqual(proc.returncode, 2)
+                        self.assertIn(needle, proc.stderr)
+                        self.assertFalse(fx["timeline_log"].exists())
+                        self.assertFalse(fx["bridge_record"].exists())
+                        self.assertEqual(len(agent.requests), 0)
 
     def test_backup_refuses_to_overwrite_existing_file(self) -> None:
         spec = importlib.util.spec_from_file_location("pair_phone_link", RUNNER)
