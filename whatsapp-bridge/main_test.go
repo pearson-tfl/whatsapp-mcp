@@ -1082,6 +1082,252 @@ func TestHandleHistorySync_LIDParticipant_ResolvedViaStore(t *testing.T) {
 	}
 }
 
+func queryMessageSenderAndOrigin(t *testing.T, ms *MessageStore, chatJID, msgID string) (sender string, isFromMe bool, content string) {
+	t.Helper()
+	err := ms.db.QueryRow(
+		"SELECT sender, is_from_me, content FROM messages WHERE id = ? AND chat_jid = ?",
+		msgID, chatJID,
+	).Scan(&sender, &isFromMe, &content)
+	if err != nil {
+		t.Fatalf("query message (%s, %s): %v", chatJID, msgID, err)
+	}
+	return sender, isFromMe, content
+}
+
+// TestHandleHistorySync_ReplayPreservesStoredSenderAndIsFromMe simulates a
+// post-relink history sync arriving with an empty LID map over messages that
+// are already stored. History sync must never overwrite sender or is_from_me
+// on existing rows, while still inserting messages that were not yet stored.
+func TestHandleHistorySync_ReplayPreservesStoredSenderAndIsFromMe(t *testing.T) {
+	groupJID := types.JID{User: "120363428798290801", Server: types.GroupServer}
+	chatJID := groupJID.String()
+
+	johnPhone := "447700900001"
+	alicePhone := "447700900002"
+	bobPhone := types.JID{User: "447700900003", Server: types.DefaultUserServer}
+	unmappedAgentLID := types.JID{User: "998877665544", Server: types.HiddenUserServer}
+	unmappedAliceLID := types.JID{User: "112233445566", Server: types.HiddenUserServer}
+
+	// Empty LID store mimics a freshly relinked device store.
+	client := newTestClientWithSelf(&mockLIDStore{}, selfPhone)
+	ms := newTestMessageStore(t)
+	logger := testLogger()
+
+	baseTS := time.Unix(1732000000, 0).UTC()
+	if err := ms.StoreChat(chatJID, "Ops Group", baseTS); err != nil {
+		t.Fatalf("seed chat: %v", err)
+	}
+
+	seeded := []struct {
+		id       string
+		sender   string
+		isFromMe bool
+		content  string
+		ts       time.Time
+	}{
+		{"msg-john-as-self", johnPhone, false, "approved", baseTS},
+		{"msg-self-as-lid", selfPhone.User, true, "deploying now", baseTS.Add(time.Minute)},
+		{"msg-other-as-lid", alicePhone, false, "looks good", baseTS.Add(2 * time.Minute)},
+	}
+	for _, row := range seeded {
+		if err := ms.StoreMessage(row.id, chatJID, row.sender, row.content, row.ts, row.isFromMe, "", "", "", nil, nil, nil, 0, ""); err != nil {
+			t.Fatalf("seed %s: %v", row.id, err)
+		}
+	}
+
+	historySync := &events.HistorySync{
+		Data: &waProto.HistorySync{
+			SyncType: waProto.HistorySync_RECENT.Enum(),
+			Conversations: []*waProto.Conversation{
+				{
+					ID: proto.String(chatJID),
+					Messages: []*waProto.HistorySyncMsg{
+						{
+							// Existing row from John, replayed as FromMe=true.
+							Message: &waProto.WebMessageInfo{
+								Key: &waCommon.MessageKey{
+									ID:     proto.String("msg-john-as-self"),
+									FromMe: proto.Bool(true),
+								},
+								MessageTimestamp: proto.Uint64(uint64(baseTS.Unix())),
+								Message:          &waProto.Message{Conversation: proto.String("approved")},
+							},
+						},
+						{
+							// Existing row from self, replayed as FromMe=false with unmapped LID.
+							Message: &waProto.WebMessageInfo{
+								Key: &waCommon.MessageKey{
+									ID:          proto.String("msg-self-as-lid"),
+									FromMe:      proto.Bool(false),
+									Participant: proto.String(unmappedAgentLID.String()),
+								},
+								MessageTimestamp: proto.Uint64(uint64(baseTS.Add(time.Minute).Unix())),
+								Message:          &waProto.Message{Conversation: proto.String("deploying now")},
+							},
+						},
+						{
+							// Existing row from Alice, replayed with unmapped LID participant.
+							Message: &waProto.WebMessageInfo{
+								Key: &waCommon.MessageKey{
+									ID:          proto.String("msg-other-as-lid"),
+									FromMe:      proto.Bool(false),
+									Participant: proto.String(unmappedAliceLID.String()),
+								},
+								MessageTimestamp: proto.Uint64(uint64(baseTS.Add(2 * time.Minute).Unix())),
+								Message:          &waProto.Message{Conversation: proto.String("looks good")},
+							},
+						},
+						{
+							// Unseen row in the same conversation: must still be stored.
+							Message: &waProto.WebMessageInfo{
+								Key: &waCommon.MessageKey{
+									ID:          proto.String("msg-new-history"),
+									FromMe:      proto.Bool(false),
+									Participant: proto.String(bobPhone.String()),
+								},
+								MessageTimestamp: proto.Uint64(uint64(baseTS.Add(3 * time.Minute).Unix())),
+								Message:          &waProto.Message{Conversation: proto.String("new history row")},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	handleHistorySync(client, ms, historySync, logger)
+
+	for _, want := range seeded {
+		gotSender, gotFromMe, gotContent := queryMessageSenderAndOrigin(t, ms, chatJID, want.id)
+		if gotSender != want.sender || gotFromMe != want.isFromMe {
+			t.Errorf("%s: got (sender=%q, is_from_me=%v), want (sender=%q, is_from_me=%v)",
+				want.id, gotSender, gotFromMe, want.sender, want.isFromMe)
+		}
+		if gotContent != want.content {
+			t.Errorf("%s: content = %q, want %q", want.id, gotContent, want.content)
+		}
+	}
+
+	gotSender, gotFromMe, gotContent := queryMessageSenderAndOrigin(t, ms, chatJID, "msg-new-history")
+	if gotSender != bobPhone.User || gotFromMe != false || gotContent != "new history row" {
+		t.Errorf("msg-new-history: got (sender=%q, is_from_me=%v, content=%q), want (%q, false, %q)",
+			gotSender, gotFromMe, gotContent, bobPhone.User, "new history row")
+	}
+}
+
+// TestHandleHistorySync_DMReplayPreservesStoredSenderAndIsFromMe covers
+// direct-message chats where Key.Participant is omitted and history sync
+// derives sender from FromMe and the conversation JID.
+func TestHandleHistorySync_DMReplayPreservesStoredSenderAndIsFromMe(t *testing.T) {
+	chatJID := phonePN.String()
+	client := newTestClientWithSelf(&mockLIDStore{}, selfPhone)
+	ms := newTestMessageStore(t)
+	logger := testLogger()
+
+	baseTS := time.Unix(1732001000, 0).UTC()
+	if err := ms.StoreChat(chatJID, "John", baseTS); err != nil {
+		t.Fatalf("seed chat: %v", err)
+	}
+	if err := ms.StoreMessage("dm-in", chatJID, phonePN.User, "yes go ahead", baseTS, false, "", "", "", nil, nil, nil, 0, "quoted-1"); err != nil {
+		t.Fatalf("seed dm-in: %v", err)
+	}
+	if err := ms.StoreMessage("dm-out", chatJID, selfPhone.User, "sent", baseTS.Add(time.Minute), true, "", "", "", nil, nil, nil, 0, ""); err != nil {
+		t.Fatalf("seed dm-out: %v", err)
+	}
+
+	historySync := &events.HistorySync{
+		Data: &waProto.HistorySync{
+			SyncType: waProto.HistorySync_RECENT.Enum(),
+			Conversations: []*waProto.Conversation{
+				{
+					ID: proto.String(chatJID),
+					Messages: []*waProto.HistorySyncMsg{
+						{
+							// Incoming DM message replayed as FromMe=true.
+							Message: &waProto.WebMessageInfo{
+								Key: &waCommon.MessageKey{
+									ID:     proto.String("dm-in"),
+									FromMe: proto.Bool(true),
+								},
+								MessageTimestamp: proto.Uint64(uint64(baseTS.Unix())),
+								Message:          &waProto.Message{Conversation: proto.String("yes go ahead")},
+							},
+						},
+						{
+							// Outgoing DM message replayed as FromMe=false.
+							Message: &waProto.WebMessageInfo{
+								Key: &waCommon.MessageKey{
+									ID:     proto.String("dm-out"),
+									FromMe: proto.Bool(false),
+								},
+								MessageTimestamp: proto.Uint64(uint64(baseTS.Add(time.Minute).Unix())),
+								Message:          &waProto.Message{Conversation: proto.String("sent")},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	handleHistorySync(client, ms, historySync, logger)
+
+	gotSender, gotFromMe, _ := queryMessageSenderAndOrigin(t, ms, chatJID, "dm-in")
+	if gotSender != phonePN.User || gotFromMe != false {
+		t.Errorf("dm-in: got (sender=%q, is_from_me=%v), want (%q, false)", gotSender, gotFromMe, phonePN.User)
+	}
+	var gotQuoted sql.NullString
+	if err := ms.db.QueryRow("SELECT quoted_message_id FROM messages WHERE id = ? AND chat_jid = ?", "dm-in", chatJID).Scan(&gotQuoted); err != nil {
+		t.Fatalf("query quoted_message_id: %v", err)
+	}
+	if !gotQuoted.Valid || gotQuoted.String != "quoted-1" {
+		t.Errorf("dm-in quoted_message_id = %v, want %q", gotQuoted, "quoted-1")
+	}
+
+	gotSender, gotFromMe, _ = queryMessageSenderAndOrigin(t, ms, chatJID, "dm-out")
+	if gotSender != selfPhone.User || gotFromMe != true {
+		t.Errorf("dm-out: got (sender=%q, is_from_me=%v), want (%q, true)", gotSender, gotFromMe, selfPhone.User)
+	}
+}
+
+// TestHandleMessage_LiveReplayUpdatesSenderAndIsFromMe verifies that live
+// message handling retains its existing upsert behavior on conflict.
+func TestHandleMessage_LiveReplayUpdatesSenderAndIsFromMe(t *testing.T) {
+	t.Setenv("WEBHOOK_ENABLED", "false")
+	chatJID := phonePN.String()
+	client := newTestClientWithSelf(&mockLIDStore{}, selfPhone)
+	ms := newTestMessageStore(t)
+	logger := testLogger()
+
+	ts := time.Unix(1732002000, 0).UTC()
+	if err := ms.StoreChat(chatJID, "Peer", ts); err != nil {
+		t.Fatalf("seed chat: %v", err)
+	}
+	if err := ms.StoreMessage("live-1", chatJID, "998877665544", "hello", ts, false, "", "", "", nil, nil, nil, 0, ""); err != nil {
+		t.Fatalf("seed live-1: %v", err)
+	}
+
+	liveMsg := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     phonePN,
+				Sender:   selfLID,
+				IsFromMe: true,
+			},
+			ID:        "live-1",
+			Timestamp: ts,
+		},
+		Message: &waProto.Message{Conversation: proto.String("hello")},
+	}
+
+	handleMessage(client, ms, liveMsg, logger)
+
+	gotSender, gotFromMe, _ := queryMessageSenderAndOrigin(t, ms, chatJID, "live-1")
+	if gotSender != selfPhone.User || gotFromMe != true {
+		t.Errorf("live-1: got (sender=%q, is_from_me=%v), want (%q, true)", gotSender, gotFromMe, selfPhone.User)
+	}
+}
+
 func TestMigrateLegacyLIDChatsToPhoneJIDs_MigratesAndIsIdempotent(t *testing.T) {
 	ms := newTestMessageStore(t)
 	logger := testLogger()
