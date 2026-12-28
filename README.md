@@ -594,6 +594,7 @@ Caveats:
 - **The phone decides the actual cap.** The flag requests up to 10 years / 100 GB, but WhatsApp's iOS primary device enforces its own retention policy. iPad companion is documented at ~1 year max; other linked devices appear to follow similar logic.
 - **Only effective on a fresh pair.** With `whatsapp.db` already present, no new pair handshake fires and the flag is a no-op.
 - **Messages the phone has deleted are not recoverable** — auto-expire, low-storage cleanup, and manual delete all leave no trace for the phone to share.
+- **Existing sender labels are preserved across history sync.** When pair-time or on-demand history sync replays a message already stored in `messages.db`, the bridge keeps the stored `sender` and `is_from_me` values (live message handling still upserts them as before). This prevents a relink with an empty LID map from rewriting previously recorded senders.
 
 ### Requesting history for a single chat (on-demand)
 

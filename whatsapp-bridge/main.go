@@ -832,11 +832,27 @@ const (
 	storeHistoryMessageSQL = insertMessageSQLPrefix + updateMessageMetadataSQL
 )
 
-func (store *MessageStore) storeMessage(preserveOriginOnConflict bool, id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
-	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64,
-	quotedMessageId string) error {
+// StoredMessage holds the fields persisted for a single row in the messages table.
+type StoredMessage struct {
+	ID              string
+	ChatJID         string
+	Sender          string
+	Content         string
+	Timestamp       time.Time
+	IsFromMe        bool
+	MediaType       string
+	Filename        string
+	URL             string
+	MediaKey        []byte
+	FileSHA256      []byte
+	FileEncSHA256   []byte
+	FileLength      uint64
+	QuotedMessageID string
+}
+
+func (store *MessageStore) storeMessage(msg StoredMessage, preserveOriginOnConflict bool) error {
 	// Only store if there's actual content or media
-	if content == "" && mediaType == "" {
+	if msg.Content == "" && msg.MediaType == "" {
 		return nil
 	}
 
@@ -846,8 +862,8 @@ func (store *MessageStore) storeMessage(preserveOriginOnConflict bool, id, chatJ
 	// kept null, and ignores an incoming null so it cannot clobber a
 	// previously-stored ID.
 	var qmid interface{}
-	if quotedMessageId != "" {
-		qmid = quotedMessageId
+	if msg.QuotedMessageID != "" {
+		qmid = msg.QuotedMessageID
 	}
 
 	query := storeLiveMessageSQL
@@ -857,7 +873,8 @@ func (store *MessageStore) storeMessage(preserveOriginOnConflict bool, id, chatJ
 
 	_, err := store.db.Exec(
 		query,
-		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, qmid,
+		msg.ID, msg.ChatJID, msg.Sender, msg.Content, msg.Timestamp, msg.IsFromMe,
+		msg.MediaType, msg.Filename, msg.URL, msg.MediaKey, msg.FileSHA256, msg.FileEncSHA256, msg.FileLength, qmid,
 	)
 	return err
 }
@@ -866,8 +883,22 @@ func (store *MessageStore) storeMessage(preserveOriginOnConflict bool, id, chatJ
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64,
 	quotedMessageId string) error {
-	return store.storeMessage(false, id, chatJID, sender, content, timestamp, isFromMe,
-		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, quotedMessageId)
+	return store.storeMessage(StoredMessage{
+		ID:              id,
+		ChatJID:         chatJID,
+		Sender:          sender,
+		Content:         content,
+		Timestamp:       timestamp,
+		IsFromMe:        isFromMe,
+		MediaType:       mediaType,
+		Filename:        filename,
+		URL:             url,
+		MediaKey:        mediaKey,
+		FileSHA256:      fileSHA256,
+		FileEncSHA256:   fileEncSHA256,
+		FileLength:      fileLength,
+		QuotedMessageID: quotedMessageId,
+	}, false)
 }
 
 // StoreHistoryMessage stores a message from WhatsApp history sync while
@@ -875,11 +906,8 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 // History sync carries no SenderAlt and relies on the whatsmeow LID map,
 // which is empty after a relink; keeping stored origin labels prevents a
 // relink replay from reassigning previously recorded messages.
-func (store *MessageStore) StoreHistoryMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
-	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
-	return store.storeMessage(true, id, chatJID, sender, content, timestamp, isFromMe,
-		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
-		"") // quoted_message_id: history sync does not carry ContextInfo
+func (store *MessageStore) StoreHistoryMessage(msg StoredMessage) error {
+	return store.storeMessage(msg, true)
 }
 
 // MarkMessageDeleted records a "delete for everyone" event by stamping
@@ -3591,21 +3619,21 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				}
 				msgTimestamp := time.Unix(int64(ts), 0)
 
-				err = messageStore.StoreHistoryMessage(
-					msgID,
-					chatJID,
-					sender,
-					content,
-					msgTimestamp,
-					isFromMe,
-					mediaType,
-					filename,
-					url,
-					mediaKey,
-					fileSHA256,
-					fileEncSHA256,
-					fileLength,
-				)
+				err = messageStore.StoreHistoryMessage(StoredMessage{
+					ID:            msgID,
+					ChatJID:       chatJID,
+					Sender:        sender,
+					Content:       content,
+					Timestamp:     msgTimestamp,
+					IsFromMe:      isFromMe,
+					MediaType:     mediaType,
+					Filename:      filename,
+					URL:           url,
+					MediaKey:      mediaKey,
+					FileSHA256:    fileSHA256,
+					FileEncSHA256: fileEncSHA256,
+					FileLength:    fileLength,
+				})
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)
 				} else {
