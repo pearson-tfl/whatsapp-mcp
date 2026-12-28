@@ -38,6 +38,16 @@ A Model Context Protocol (MCP) server for WhatsApp, enabling Claude to read and 
 - Claude Desktop or Cursor
 - FFmpeg (optional, for voice message conversion)
 
+**Intel macOS:** patched `cryptography` releases have no Intel Mac wheels, so
+`uv` builds that package from source. Install the Xcode Command Line Tools
+(`xcode-select --install`) and `brew install rust openssl@3 pkg-config`, then run
+the first install yourself:
+
+```bash
+cd whatsapp-mcp-server
+OPENSSL_DIR="$(brew --prefix openssl@3)" uv sync
+```
+
 ### Quick Start
 
 1. **Clone the repository**
@@ -904,7 +914,7 @@ This project is a maintained fork of [lharries/whatsapp-mcp](https://github.com/
 - `get_contact` tool, `sender_display` field, and LID ↔ phone resolution via the whatsmeow store
 - Live capture of incoming voice/video calls into a `calls` table
 - `--full-history-pair` flag to request extended history at pair time
-- Resilience: recovers from `StreamReplaced` session conflicts; pinned `anyio` to dodge a cancel-scope regression
+- Resilience: recovers from `StreamReplaced` session conflicts
 - CI/CD with GitHub Actions, Release Please for automated versioning, and Dependabot
 
 The full release-by-release list lives in [CHANGELOG.md](CHANGELOG.md).
