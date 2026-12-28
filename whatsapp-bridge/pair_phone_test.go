@@ -680,6 +680,81 @@ func TestRunPairPhoneOnceKeepsCodeSinkOpenDuringWindowAndClosesBeforeCleanup(t *
 	}
 }
 
+func TestRunPairPhoneOnceFailsOnSinkCloseErrorAcrossOutcomes(t *testing.T) {
+	const secretPhone = "447700900123"
+	const secretCode = "CLOS-9999"
+
+	cases := []struct {
+		name          string
+		safetyTimeout time.Duration
+		afterPair     func(qrCh chan whatsmeow.QRChannelItem)
+	}{
+		{
+			name:          "safety_timeout_expiry",
+			safetyTimeout: 30 * time.Millisecond,
+			afterPair:     func(_ chan whatsmeow.QRChannelItem) {},
+		},
+		{
+			name:          "qr_channel_closed_expiry",
+			safetyTimeout: 5 * time.Second,
+			afterPair: func(qrCh chan whatsmeow.QRChannelItem) {
+				close(qrCh)
+			},
+		},
+		{
+			name:          "qr_channel_timeout_expiry",
+			safetyTimeout: 5 * time.Second,
+			afterPair: func(qrCh chan whatsmeow.QRChannelItem) {
+				qrCh <- whatsmeow.QRChannelTimeout
+				close(qrCh)
+			},
+		},
+		{
+			name:          "paired_success",
+			safetyTimeout: 5 * time.Second,
+			afterPair: func(qrCh chan whatsmeow.QRChannelItem) {
+				qrCh <- whatsmeow.QRChannelSuccess
+				close(qrCh)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			qrCh := make(chan whatsmeow.QRChannelItem, 4)
+			fake := &fakePairClient{
+				qrChan:   qrCh,
+				pairCode: secretCode,
+				onConnect: func(_ *fakePairClient) {
+					go func() {
+						qrCh <- whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "qr-1"}
+					}()
+				},
+				onPair: func(_ *fakePairClient) {
+					go tc.afterPair(qrCh)
+				},
+			}
+			sink := &recordingWriteCloser{
+				closeErr: errString("close failed for " + secretCode + " " + secretPhone),
+			}
+
+			outcome, err := runPairPhoneOnce(context.Background(), fake, secretPhone, sink, tc.safetyTimeout)
+			if err == nil {
+				t.Fatalf("expected error on sink close failure, got outcome=%q", outcome)
+			}
+			if outcome != "" {
+				t.Errorf("outcome = %q, want empty on sink close error", outcome)
+			}
+			if !strings.Contains(err.Error(), "failed to close pairing code sink") {
+				t.Errorf("unexpected error message: %v", err)
+			}
+			if strings.Contains(err.Error(), secretCode) || strings.Contains(err.Error(), secretPhone) {
+				t.Errorf("sink close error leaked secret: %v", err)
+			}
+		})
+	}
+}
+
 type recordingLogger struct {
 	mu  sync.Mutex
 	buf bytes.Buffer

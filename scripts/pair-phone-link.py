@@ -12,8 +12,8 @@ Steps on "go":
      bearer token via Agent-Harness-Reconfig wa_bridge_auth.py), including phone
      steps and expiry clock time.
   5. Wait for the bridge to finish, restart com.whatsapp-bridge unconditionally,
-     recount stored sender/is_from_me labels against the backup on "paired", and
-     print only "paired" (exit 0) or "expired" (exit 1).
+     recount stored sender/is_from_me labels against the backup, and print
+     only "paired" (exit 0) or "expired" (exit 1).
 
 Run with `--recount [BACKUP_PATH]` afterwards to re-run the label recount once
 history sync has settled.

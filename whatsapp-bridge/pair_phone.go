@@ -294,23 +294,24 @@ func runPairPhoneOnce(ctx context.Context, cli pairPhoneClient, phone string, co
 	}
 	defer func() { _ = closeSink() }()
 
+	finishOutcome := func(outcome pairOutcome) (pairOutcome, error) {
+		if closeErr := closeSink(); closeErr != nil {
+			return "", sanitizePairError(fmt.Errorf("failed to close pairing code sink: %w", closeErr), phone, issuedCode)
+		}
+		return outcome, nil
+	}
+
 	for {
 		select {
 		case <-runCtx.Done():
 			if codeRequested && errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-				if closeErr := closeSink(); closeErr != nil {
-					return "", sanitizePairError(fmt.Errorf("failed to close pairing code sink: %w", closeErr), phone, issuedCode)
-				}
-				return pairOutcomeExpired, nil
+				return finishOutcome(pairOutcomeExpired)
 			}
 			return "", sanitizePairError(runCtx.Err(), phone, issuedCode)
 		case evt, ok := <-qrChan:
 			if !ok {
 				if codeRequested {
-					if closeErr := closeSink(); closeErr != nil {
-						return "", sanitizePairError(fmt.Errorf("failed to close pairing code sink: %w", closeErr), phone, issuedCode)
-					}
-					return pairOutcomeExpired, nil
+					return finishOutcome(pairOutcomeExpired)
 				}
 				return "", errors.New("login channel closed before a pairing code was requested")
 			}
@@ -336,17 +337,15 @@ func runPairPhoneOnce(ctx context.Context, cli pairPhoneClient, phone string, co
 					return "", sanitizePairError(fmt.Errorf("failed to deliver pairing code: %w", writeErr), phone, issuedCode)
 				}
 			case whatsmeow.QRChannelSuccess.Event:
-				if closeErr := closeSink(); closeErr != nil {
-					return "", sanitizePairError(fmt.Errorf("failed to close pairing code sink: %w", closeErr), phone, issuedCode)
+				outcome, finishErr := finishOutcome(pairOutcomePaired)
+				if finishErr != nil {
+					return "", finishErr
 				}
 				cli.WaitPostPair(runCtx)
-				return pairOutcomePaired, nil
+				return outcome, nil
 			case whatsmeow.QRChannelTimeout.Event:
 				if codeRequested {
-					if closeErr := closeSink(); closeErr != nil {
-						return "", sanitizePairError(fmt.Errorf("failed to close pairing code sink: %w", closeErr), phone, issuedCode)
-					}
-					return pairOutcomeExpired, nil
+					return finishOutcome(pairOutcomeExpired)
 				}
 				return "", errors.New("login socket timed out before a pairing code was requested")
 			case whatsmeow.QRChannelEventError:
