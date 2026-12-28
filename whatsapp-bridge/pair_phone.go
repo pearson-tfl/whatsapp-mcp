@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -218,6 +219,24 @@ func openPairCodeFD(fd int) (io.WriteCloser, error) {
 	return f, nil
 }
 
+var (
+	pairCodeHyphenRe  = regexp.MustCompile(`\b[A-Za-z0-9]{4}-[A-Za-z0-9]{4}\b`)
+	pairCodeCompactRe = regexp.MustCompile(`(?i)((?:link|pairing)\s+code[^:\n]*:\s*)[A-Za-z0-9]{8}\b`)
+)
+
+// redactPairingCodeForLog scrubs 8-character WhatsApp pairing codes from
+// pairing-code chat messages before they are written to bridge stdout/logs.
+func redactPairingCodeForLog(content string) string {
+	lower := strings.ToLower(content)
+	if !strings.Contains(lower, "link code") &&
+		!strings.Contains(lower, "pairing code") &&
+		!strings.Contains(lower, "link with phone number") {
+		return content
+	}
+	redacted := pairCodeHyphenRe.ReplaceAllString(content, "[redacted-pair-code]")
+	return pairCodeCompactRe.ReplaceAllString(redacted, "${1}[redacted-pair-code]")
+}
+
 func sanitizePairError(err error, secrets ...string) error {
 	if err == nil {
 		return nil
@@ -359,15 +378,21 @@ func executePairPhoneCLI(
 		_, _ = fmt.Fprintln(stderr, sanitizePairError(err, phone).Error())
 		return 2
 	}
-	defer func() {
-		if cleanup != nil {
-			_ = cleanup()
-		}
-	}()
 
-	outcome, err := runPairPhoneOnce(ctx, cli, phone, sink, defaultPairSafetyTimeout)
-	if err != nil {
-		_, _ = fmt.Fprintln(stderr, sanitizePairError(err, phone).Error())
+	outcome, runErr := runPairPhoneOnce(ctx, cli, phone, sink, defaultPairSafetyTimeout)
+	var cleanupErr error
+	if cleanup != nil {
+		cleanupErr = cleanup()
+	}
+	if runErr != nil {
+		if cleanupErr != nil {
+			runErr = fmt.Errorf("%w; cleanup failed: %v", runErr, cleanupErr)
+		}
+		_, _ = fmt.Fprintln(stderr, sanitizePairError(runErr, phone).Error())
+		return 2
+	}
+	if cleanupErr != nil {
+		_, _ = fmt.Fprintln(stderr, sanitizePairError(fmt.Errorf("failed to close pairing session store: %w", cleanupErr), phone).Error())
 		return 2
 	}
 	_, _ = fmt.Fprintln(stdout, string(outcome))

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -12,7 +13,14 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waWeb"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 type fakePairClient struct {
@@ -549,4 +557,159 @@ func TestOpenPairCodeFDWritesOnlyToPipe(t *testing.T) {
 	if string(got) != "PIPE-7777\n" {
 		t.Errorf("pipe read = %q, want %q", string(got), "PIPE-7777\n")
 	}
+}
+
+func TestExecutePairPhoneCLIFailsWhenCleanupFails(t *testing.T) {
+	const secretPhone = "447700900123"
+	const secretCode = "CLEN-4321"
+
+	qrCh := make(chan whatsmeow.QRChannelItem, 4)
+	fake := &fakePairClient{
+		qrChan:   qrCh,
+		pairCode: secretCode,
+		onConnect: func(f *fakePairClient) {
+			go func() {
+				qrCh <- whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "qr-1"}
+				qrCh <- whatsmeow.QRChannelSuccess
+				close(qrCh)
+			}()
+		},
+	}
+	sink := &recordingWriteCloser{}
+	var stdout, stderr bytes.Buffer
+
+	rc := executePairPhoneCLI(
+		context.Background(),
+		3,
+		strings.NewReader(secretPhone+"\n"),
+		&stdout,
+		&stderr,
+		func(_ context.Context) (pairPhoneClient, func() error, error) {
+			return fake, func() error { return errString("failed closing whatsapp.db for " + secretPhone) }, nil
+		},
+		func(_ int) (io.WriteCloser, error) { return sink, nil },
+	)
+
+	if rc != 2 {
+		t.Errorf("exit code = %d, want 2 on cleanup failure", rc)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want empty on cleanup failure", stdout.String())
+	}
+	if stderr.Len() == 0 {
+		t.Error("expected cleanup error on stderr")
+	}
+	if strings.Contains(stderr.String(), secretPhone) || strings.Contains(stderr.String(), secretCode) {
+		t.Errorf("stderr leaked secret: %q", stderr.String())
+	}
+}
+
+type recordingLogger struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *recordingLogger) write(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, _ = fmt.Fprintf(&l.buf, msg+"\n", args...)
+}
+
+func (l *recordingLogger) Warnf(msg string, args ...any)  { l.write(msg, args...) }
+func (l *recordingLogger) Errorf(msg string, args ...any) { l.write(msg, args...) }
+func (l *recordingLogger) Infof(msg string, args ...any)  { l.write(msg, args...) }
+func (l *recordingLogger) Debugf(msg string, args ...any) { l.write(msg, args...) }
+func (l *recordingLogger) Sub(_ string) waLog.Logger      { return l }
+
+func TestHandleHistorySyncAndHandleMessageRedactPairingCodeFromLogs(t *testing.T) {
+	t.Setenv("WEBHOOK_ENABLED", "false")
+
+	const secretCode = "ZXCV-9876"
+	pairMsg := "WhatsApp link code for your personal bridge: " + secretCode + "\n\nSteps on your phone:\nWhatsApp > Linked devices > Link a device > Link with phone number instead"
+	chatJID := "447700900111@s.whatsapp.net"
+
+	t.Run("history sync", func(t *testing.T) {
+		ms := newTestMessageStore(t)
+		client := newTestClient(&mockLIDStore{})
+		recLog := &recordingLogger{}
+
+		historySync := &events.HistorySync{
+			Data: &waHistorySync.HistorySync{
+				Conversations: []*waHistorySync.Conversation{
+					{
+						ID: proto.String(chatJID),
+						Messages: []*waHistorySync.HistorySyncMsg{
+							{
+								Message: &waWeb.WebMessageInfo{
+									Key: &waCommon.MessageKey{
+										RemoteJID: proto.String(chatJID),
+										ID:        proto.String("hist-pair-1"),
+										FromMe:    proto.Bool(false),
+									},
+									MessageTimestamp: proto.Uint64(uint64(time.Now().Unix())),
+									Message: &waProto.Message{
+										Conversation: proto.String(pairMsg),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		handleHistorySync(client, ms, historySync, recLog)
+
+		logged := recLog.buf.String()
+		if strings.Contains(logged, secretCode) {
+			t.Errorf("history sync log leaked pairing code: %s", logged)
+		}
+		if !strings.Contains(logged, "[redacted-pair-code]") {
+			t.Errorf("expected redacted placeholder in history sync log, got: %s", logged)
+		}
+	})
+
+	t.Run("live message", func(t *testing.T) {
+		ms := newTestMessageStore(t)
+		client := newTestClient(&mockLIDStore{})
+		recLog := &recordingLogger{}
+
+		origStdout := os.Stdout
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe failed: %v", err)
+		}
+		os.Stdout = w
+		defer func() { os.Stdout = origStdout }()
+
+		msg := &events.Message{
+			Info: types.MessageInfo{
+				MessageSource: types.MessageSource{
+					Chat:   types.NewJID("447700900111", types.DefaultUserServer),
+					Sender: types.NewJID("447700900111", types.DefaultUserServer),
+				},
+				ID:        "live-pair-1",
+				Timestamp: time.Now(),
+			},
+			Message: &waProto.Message{
+				Conversation: proto.String(pairMsg),
+			},
+		}
+
+		handleMessage(client, ms, msg, recLog)
+		_ = w.Close()
+		outBytes, readErr := io.ReadAll(r)
+		_ = r.Close()
+		if readErr != nil {
+			t.Fatalf("read captured stdout failed: %v", readErr)
+		}
+
+		captured := string(outBytes) + recLog.buf.String()
+		if strings.Contains(captured, secretCode) {
+			t.Errorf("handleMessage log leaked pairing code: %s", captured)
+		}
+		if !strings.Contains(captured, "[redacted-pair-code]") {
+			t.Errorf("expected redacted placeholder in handleMessage stdout, got: %s", captured)
+		}
+	})
 }

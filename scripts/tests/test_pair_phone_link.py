@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import datetime
 import http.server
+import importlib.util
 import json
 import os
 import pathlib
@@ -18,6 +20,9 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 RUNNER = REPO_ROOT / "scripts" / "pair-phone-link.py"
+REAL_WA_BRIDGE_AUTH = pathlib.Path(
+    "/Users/johnp/Code/Agent-Harness-Reconfig/ops/signal-pm/whatsapp-poll/wa_bridge_auth.py"
+)
 FAKE_PHONE = "447700900123"
 FAKE_JID = f"{FAKE_PHONE}@s.whatsapp.net"
 FAKE_TOKEN = "agent-secret-token-1234567890"
@@ -89,6 +94,7 @@ def make_fixture(
     bridge_outcome: str = "paired",
     bridge_exit: int = 0,
     bridge_code: str = FAKE_CODE,
+    bridge_wait_for_file: pathlib.Path | None = None,
     bridge_delay_after_code: float = 0.0,
     bridge_skip_code: bool = False,
     bridge_stderr: str = "",
@@ -96,6 +102,9 @@ def make_fixture(
     token_value: str = FAKE_TOKEN,
     env_content: str = f'JOHN_JID="{FAKE_JID}"\n',
     initially_loaded: bool = True,
+    launchctl_print_exit: int | None = None,
+    launchctl_sigterm_parent_on_bootout: bool = False,
+    mutate_db_on_kickstart: bool = False,
 ) -> dict[str, pathlib.Path]:
     home = root / "home"
     fakebin = root / "fakebin"
@@ -108,14 +117,26 @@ def make_fixture(
     for d in (fakebin, store_dir, agent_store, launch_agents, env_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    # Real WAL-mode SQLite messages.db with sample data.
+    # Real WAL-mode SQLite messages.db matching whatsapp-bridge's schema.
     messages_db = store_dir / "messages.db"
     conn = sqlite3.connect(str(messages_db))
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT)")
-    conn.execute("CREATE TABLE messages (id TEXT PRIMARY KEY, chat_jid TEXT, content TEXT)")
+    conn.execute(
+        """
+        CREATE TABLE messages (
+            id TEXT,
+            chat_jid TEXT,
+            sender TEXT,
+            content TEXT,
+            is_from_me BOOLEAN,
+            PRIMARY KEY (id, chat_jid)
+        )
+        """
+    )
     conn.execute("INSERT INTO chats VALUES ('c1@s.whatsapp.net', 'Alice')")
-    conn.execute("INSERT INTO messages VALUES ('m1', 'c1@s.whatsapp.net', 'hello')")
+    conn.execute("INSERT INTO messages VALUES ('m1', 'c1@s.whatsapp.net', 'alice', 'hello', 0)")
+    conn.execute("INSERT INTO messages VALUES ('m2', 'c1@s.whatsapp.net', 'me', 'hi back', 1)")
     conn.commit()
     conn.close()
 
@@ -137,24 +158,37 @@ def make_fixture(
     launchctl_path = fakebin / "launchctl"
     launchctl_path.write_text(
         f"""#!{sys.executable}
-import pathlib, sys
+import os, pathlib, signal, sqlite3, sys, time
 log = pathlib.Path({str(timeline_log)!r})
 state = pathlib.Path({str(launchd_state)!r})
+db_path = pathlib.Path({str(messages_db)!r})
 args = sys.argv[1:]
 with log.open("a", encoding="utf-8") as f:
     f.write("launchctl " + " ".join(args) + "\\n")
 cmd = args[0] if args else ""
+forced_print_exit = {launchctl_print_exit!r}
 if cmd == "print":
+    if forced_print_exit is not None:
+        sys.stderr.write("launchctl error\\n")
+        sys.exit(forced_print_exit)
     sys.exit(0 if state.exists() else 113)
 elif cmd == "bootout":
     if state.exists():
         state.unlink()
+        if {launchctl_sigterm_parent_on_bootout!r}:
+            os.kill(os.getppid(), signal.SIGTERM)
+            time.sleep(0.05)
         sys.exit(0)
     sys.exit(3)
 elif cmd == "bootstrap":
     state.write_text("loaded\\n", encoding="utf-8")
     sys.exit(0)
 elif cmd == "kickstart":
+    if {mutate_db_on_kickstart!r}:
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("UPDATE messages SET sender = 'overwritten', is_from_me = 1 WHERE id = 'm1'")
+        conn.commit()
+        conn.close()
     sys.exit(0 if state.exists() else 113)
 sys.exit(0)
 """,
@@ -162,7 +196,7 @@ sys.exit(0)
     )
     launchctl_path.chmod(0o755)
 
-    # Fake whatsapp-bridge executable implementing the one-shot CLI contract.
+    wait_path_str = str(bridge_wait_for_file) if bridge_wait_for_file else ""
     bridge_bin = bridge_dir / "whatsapp-bridge"
     bridge_bin.write_text(
         f"""#!{sys.executable}
@@ -187,10 +221,7 @@ rec.write_text(json.dumps({{
     "device_name": os.environ.get("WHATSAPP_DEVICE_NAME", ""),
 }}), encoding="utf-8")
 
-terminated = False
 def on_term(signum, frame):
-    global terminated
-    terminated = True
     with log.open("a", encoding="utf-8") as f:
         f.write("bridge terminated\\n")
     sys.exit(143)
@@ -200,6 +231,14 @@ if not {bridge_skip_code!r}:
     with os.fdopen(fd, "w", encoding="utf-8") as sink:
         sink.write({bridge_code!r} + "\\n")
         sink.flush()
+
+wait_file = {wait_path_str!r}
+if wait_file:
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if pathlib.Path(wait_file).exists():
+            break
+        time.sleep(0.02)
 
 delay = {bridge_delay_after_code!r}
 if delay > 0:
@@ -246,6 +285,22 @@ sys.exit({bridge_exit!r})
         )
     )
 
+    auth_helper = root / "stub_wa_bridge_auth.py"
+    auth_helper.write_text(
+        f"""#!{sys.executable}
+import pathlib, sys
+tok_file = pathlib.Path({str(agent_store / ".bridge-token")!r})
+if not tok_file.is_file():
+    sys.exit(0)
+text = tok_file.read_text(encoding="utf-8").strip()
+if not text:
+    sys.stderr.write("wa_bridge_auth: empty token\\n")
+    sys.exit(1)
+sys.stdout.write("Authorization: Bearer " + text + "\\n")
+""",
+        encoding="utf-8",
+    )
+
     return {
         "home": home,
         "fakebin": fakebin,
@@ -258,6 +313,7 @@ sys.exit({bridge_exit!r})
         "timeline_log": timeline_log,
         "bridge_record": bridge_record,
         "launchd_state": launchd_state,
+        "auth_helper": auth_helper,
     }
 
 
@@ -266,6 +322,7 @@ def run_runner(
     agent_url: str,
     extra_args: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
+    use_real_auth_helper: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     env = {
         "HOME": str(fixture["home"]),
@@ -279,8 +336,12 @@ def run_runner(
         str(RUNNER),
         "--agent-bridge-url",
         agent_url,
-        *(extra_args or []),
     ]
+    if use_real_auth_helper:
+        helper_path = REAL_WA_BRIDGE_AUTH if REAL_WA_BRIDGE_AUTH.is_file() else fixture["auth_helper"]
+        cmd.extend(["--auth-helper", str(helper_path)])
+    if extra_args:
+        cmd.extend(extra_args)
     return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
 
 
@@ -289,13 +350,21 @@ class PairPhoneLinkTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             timeline = root / "timeline.log"
+            sent_marker = root / "sent.marker"
 
             def log_send(_req: dict) -> None:
                 with timeline.open("a", encoding="utf-8") as f:
                     f.write("http /api/send\n")
+                sent_marker.write_text("ok\n", encoding="utf-8")
 
             with StubAgentBridge(on_request=log_send) as agent:
-                fx = make_fixture(root, agent_port=agent.port, bridge_outcome="paired", bridge_exit=0)
+                fx = make_fixture(
+                    root,
+                    agent_port=agent.port,
+                    bridge_outcome="paired",
+                    bridge_exit=0,
+                    bridge_wait_for_file=sent_marker,
+                )
                 proc = run_runner(fx, agent.url)
 
                 self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
@@ -313,8 +382,8 @@ class PairPhoneLinkTest(unittest.TestCase):
                 try:
                     self.assertEqual(conn.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
                     self.assertEqual(
-                        conn.execute("SELECT id, content FROM messages").fetchall(),
-                        [("m1", "hello")],
+                        conn.execute("SELECT id, sender, content, is_from_me FROM messages ORDER BY id").fetchall(),
+                        [("m1", "alice", "hello", 0), ("m2", "me", "hi back", 1)],
                     )
                 finally:
                     conn.close()
@@ -363,6 +432,30 @@ class PairPhoneLinkTest(unittest.TestCase):
     def test_expired_prints_only_expired_exits_1_sends_once_and_restarts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
+            sent_marker = root / "sent.marker"
+
+            def on_send(_req: dict) -> None:
+                sent_marker.write_text("ok\n", encoding="utf-8")
+
+            with StubAgentBridge(on_request=on_send) as agent:
+                fx = make_fixture(
+                    root,
+                    agent_port=agent.port,
+                    bridge_outcome="expired",
+                    bridge_exit=1,
+                    bridge_wait_for_file=sent_marker,
+                )
+                proc = run_runner(fx, agent.url)
+
+                self.assertEqual(proc.returncode, 1, f"stderr={proc.stderr!r}")
+                self.assertEqual(proc.stdout, "expired\n")
+                self.assertEqual(proc.stderr, "")
+                self.assertEqual(len(agent.requests), 1)
+                self.assertTrue(fx["launchd_state"].exists())
+
+    def test_already_expired_bridge_does_not_deliver_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
             with StubAgentBridge() as agent:
                 fx = make_fixture(
                     root,
@@ -375,12 +468,64 @@ class PairPhoneLinkTest(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, f"stderr={proc.stderr!r}")
                 self.assertEqual(proc.stdout, "expired\n")
                 self.assertEqual(proc.stderr, "")
-                self.assertEqual(len(agent.requests), 1)
+                self.assertEqual(len(agent.requests), 0)
                 self.assertTrue(fx["launchd_state"].exists())
 
-    def test_delivery_failure_terminates_bridge_restarts_service_and_redacts_secrets(
-        self,
-    ) -> None:
+    def test_label_recount_detects_changed_sender_and_is_from_me_after_paired(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            sent_marker = root / "sent.marker"
+
+            def on_send(_req: dict) -> None:
+                sent_marker.write_text("ok\n", encoding="utf-8")
+
+            with StubAgentBridge(on_request=on_send) as agent:
+                fx = make_fixture(
+                    root,
+                    agent_port=agent.port,
+                    bridge_outcome="paired",
+                    bridge_exit=0,
+                    bridge_wait_for_file=sent_marker,
+                    mutate_db_on_kickstart=True,
+                )
+                proc = run_runner(fx, agent.url)
+
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(proc.stdout, "")
+                self.assertIn("changed_sender=1", proc.stderr)
+                self.assertIn("changed_is_from_me=1", proc.stderr)
+
+    def test_recount_standalone_mode_reports_clean_and_drifted_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            with StubAgentBridge() as agent:
+                fx = make_fixture(root, agent_port=agent.port)
+                backup = fx["store_dir"] / "messages.db.bak-20261228T1230Z-prerelink"
+                src = sqlite3.connect(str(fx["messages_db"]))
+                dst = sqlite3.connect(str(backup))
+                src.backup(dst)
+                dst.execute("PRAGMA journal_mode=DELETE")
+                dst.close()
+                src.close()
+
+                clean = run_runner(fx, agent.url, extra_args=["--recount"])
+                self.assertEqual(clean.returncode, 0, f"stderr={clean.stderr!r}")
+                self.assertIn("backup_rows=2", clean.stdout)
+                self.assertIn("changed_sender=0", clean.stdout)
+                self.assertIn("changed_is_from_me=0", clean.stdout)
+                self.assertFalse(fx["timeline_log"].exists())
+
+                conn = sqlite3.connect(str(fx["messages_db"]))
+                conn.execute("UPDATE messages SET sender = 'corrupted' WHERE id = 'm1'")
+                conn.commit()
+                conn.close()
+
+                drifted = run_runner(fx, agent.url, extra_args=["--recount", str(backup)])
+                self.assertEqual(drifted.returncode, 1)
+                self.assertIn("changed_sender=1", drifted.stdout)
+                self.assertEqual(len(agent.requests), 0)
+
+    def test_delivery_failure_terminates_bridge_restarts_service_and_redacts_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             with StubAgentBridge(status=500, body={"success": False}) as agent:
@@ -400,9 +545,7 @@ class PairPhoneLinkTest(unittest.TestCase):
                 for secret in (FAKE_CODE, FAKE_PHONE, FAKE_JID, FAKE_TOKEN):
                     self.assertNotIn(secret, proc.stderr)
 
-    def test_bridge_exit_without_code_surfaces_bridge_stderr_does_not_send_and_restarts(
-        self,
-    ) -> None:
+    def test_bridge_exit_without_code_surfaces_bridge_stderr_does_not_send_and_restarts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             with StubAgentBridge() as agent:
@@ -422,23 +565,54 @@ class PairPhoneLinkTest(unittest.TestCase):
                 self.assertEqual(len(agent.requests), 0)
                 self.assertTrue(fx["launchd_state"].exists())
 
+    def test_launchctl_print_probe_error_refuses_without_stopping_or_sending(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            with StubAgentBridge() as agent:
+                fx = make_fixture(root, agent_port=agent.port, launchctl_print_exit=5)
+                proc = run_runner(fx, agent.url)
+
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(proc.stdout, "")
+                self.assertIn("exit 5", proc.stderr)
+                self.assertEqual(len(agent.requests), 0)
+                self.assertFalse(fx["bridge_record"].exists())
+                events = fx["timeline_log"].read_text(encoding="utf-8").splitlines()
+                self.assertFalse(any("bootout" in line for line in events))
+
+    def test_sigterm_during_stop_still_restarts_launchd_service(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            with StubAgentBridge() as agent:
+                fx = make_fixture(
+                    root,
+                    agent_port=agent.port,
+                    launchctl_sigterm_parent_on_bootout=True,
+                )
+                proc = run_runner(fx, agent.url)
+
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(proc.stdout, "")
+                self.assertIn("interrupted", proc.stderr)
+                self.assertTrue(fx["launchd_state"].exists())
+                events = fx["timeline_log"].read_text(encoding="utf-8").splitlines()
+                uid = os.getuid()
+                self.assertIn(f"launchctl bootstrap gui/{uid} {fx['personal_plist']}", events)
+                self.assertIn(f"launchctl kickstart gui/{uid}/com.whatsapp-bridge", events)
+
     def test_preflight_failures_never_stop_launchd_or_send(self) -> None:
         cases = [
-            ("missing_john_jid", {"env_content": "OTHER=1\n"}, {}),
-            (
-                "lid_jid_rejected",
-                {"env_content": "JOHN_JID=999888777666@lid\n"},
-                {},
-            ),
-            ("empty_token_file", {"token_value": "   "}, {}),
+            ("missing_john_jid", {"env_content": "OTHER=1\n"}),
+            ("lid_jid_rejected", {"env_content": "JOHN_JID=999888777666@lid\n"}),
+            ("empty_token_file", {"token_value": "   "}),
         ]
-        for name, fx_kwargs, extra_env in cases:
+        for name, fx_kwargs in cases:
             with self.subTest(name=name):
                 with tempfile.TemporaryDirectory() as tmp:
                     root = pathlib.Path(tmp)
                     with StubAgentBridge() as agent:
                         fx = make_fixture(root, agent_port=agent.port, **fx_kwargs)
-                        proc = run_runner(fx, agent.url, extra_env=extra_env)
+                        proc = run_runner(fx, agent.url)
 
                         self.assertEqual(proc.returncode, 2)
                         self.assertEqual(proc.stdout, "")
@@ -448,9 +622,7 @@ class PairPhoneLinkTest(unittest.TestCase):
                         self.assertTrue(fx["launchd_state"].exists())
                         self.assertNotIn("999888777666", proc.stderr)
 
-    def test_corrupted_messages_db_fails_before_stopping_launchd_and_removes_partial_backup(
-        self,
-    ) -> None:
+    def test_corrupted_messages_db_fails_before_stopping_launchd_and_removes_partial_backup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             with StubAgentBridge() as agent:
@@ -465,16 +637,26 @@ class PairPhoneLinkTest(unittest.TestCase):
                 backups = list(fx["store_dir"].glob("messages.db.bak-*-prerelink"))
                 self.assertEqual(backups, [])
 
-    def test_token_env_and_store_dir_override_precedence(self) -> None:
+    def test_env_token_override_and_standalone_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            with StubAgentBridge() as agent:
-                fx = make_fixture(root, agent_port=agent.port)
+            sent_marker = root / "sent.marker"
+
+            def on_send(_req: dict) -> None:
+                sent_marker.write_text("ok\n", encoding="utf-8")
+
+            with StubAgentBridge(on_request=on_send) as agent:
+                fx = make_fixture(
+                    root,
+                    agent_port=agent.port,
+                    bridge_wait_for_file=sent_marker,
+                )
                 override_token = "env-override-token-999999"
                 proc = run_runner(
                     fx,
                     agent.url,
                     extra_env={"WHATSAPP_BRIDGE_TOKEN": override_token},
+                    use_real_auth_helper=False,
                 )
                 self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
                 self.assertEqual(
@@ -482,29 +664,7 @@ class PairPhoneLinkTest(unittest.TestCase):
                     f"Bearer {override_token}",
                 )
 
-            with tempfile.TemporaryDirectory() as tmp2:
-                root2 = pathlib.Path(tmp2)
-                with StubAgentBridge() as agent2:
-                    fx2 = make_fixture(root2, agent_port=agent2.port)
-                    alt_store = root2 / "alt-store"
-                    alt_store.mkdir()
-                    alt_token = "store-dir-token-888888"
-                    (alt_store / ".bridge-token").write_text(alt_token + "\n", encoding="utf-8")
-                    proc2 = run_runner(
-                        fx2,
-                        agent2.url,
-                        extra_env={"WHATSAPP_BRIDGE_STORE_DIR": str(alt_store)},
-                    )
-                    self.assertEqual(proc2.returncode, 0, f"stderr={proc2.stderr!r}")
-                    self.assertEqual(
-                        agent2.requests[0]["headers"].get("authorization"),
-                        f"Bearer {alt_token}",
-                    )
-
     def test_backup_refuses_to_overwrite_existing_file(self) -> None:
-        import datetime
-        import importlib.util
-
         spec = importlib.util.spec_from_file_location("pair_phone_link", RUNNER)
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
@@ -525,30 +685,6 @@ class PairPhoneLinkTest(unittest.TestCase):
             with self.assertRaises(mod.RunnerError):
                 mod.backup_messages_db(db, now_utc=fixed_now)
             self.assertEqual(existing.read_text(encoding="utf-8"), "keep-me")
-
-    def test_fallback_store_token_resolution_for_port_8788(self) -> None:
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("pair_phone_link", RUNNER)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_home = pathlib.Path(tmp)
-            fallback = fake_home / ".local" / "share" / "whatsapp-bridge-claude" / "store"
-            fallback.mkdir(parents=True)
-            (fallback / ".bridge-token").write_text("fallback-8788-token\n", encoding="utf-8")
-            old_tok = os.environ.pop("WHATSAPP_BRIDGE_TOKEN", None)
-            old_dir = os.environ.pop("WHATSAPP_BRIDGE_STORE_DIR", None)
-            try:
-                got = mod.resolve_bridge_token("http://localhost:8788", fake_home)
-                self.assertEqual(got, "fallback-8788-token")
-            finally:
-                if old_tok is not None:
-                    os.environ["WHATSAPP_BRIDGE_TOKEN"] = old_tok
-                if old_dir is not None:
-                    os.environ["WHATSAPP_BRIDGE_STORE_DIR"] = old_dir
 
 
 if __name__ == "__main__":

@@ -577,11 +577,13 @@ When linking a logged-out personal bridge without scanning a QR code on screen, 
 
 1. Takes a dated SQLite online backup (`store/messages.db.bak-<UTC yyyymmddThhmmZ>-prerelink`, mode `0600`, `PRAGMA integrity_check`).
 2. Stops `com.whatsapp-bridge` via `launchctl bootout`.
-3. Reads `JOHN_JID` from `~/Code/andrew-pain-workspace/ops/local.env` (never printed or passed in argv), runs the bridge in `--pair-phone-once` mode with a dedicated pipe FD, and delivers the single code once to John's direct chat through the agent bridge (`http://localhost:8788/api/send`, bearer token resolved via `WHATSAPP_BRIDGE_TOKEN`, `WHATSAPP_BRIDGE_STORE_DIR`, LaunchAgent plist port match, or `~/.local/share/whatsapp-bridge-claude/store/.bridge-token`).
-4. Restarts `com.whatsapp-bridge` unconditionally and prints only `paired` (exit 0) or `expired` (exit 1). If the code expires (~160 s), it stops without requesting a second code; QR linking remains available as fallback.
+3. Reads `JOHN_JID` from `~/Code/andrew-pain-workspace/ops/local.env` (never printed or passed in argv), runs the bridge in `--pair-phone-once` mode with a dedicated pipe FD, and delivers the single code once while the bridge is live to John's direct chat through the agent bridge (`http://localhost:8788/api/send`, bearer token resolved via `~/Code/Agent-Harness-Reconfig/ops/signal-pm/whatsapp-poll/wa_bridge_auth.py` with fallback to `WHATSAPP_BRIDGE_TOKEN`).
+4. Restarts `com.whatsapp-bridge` unconditionally, verifies stored `sender` and `is_from_me` labels against the backup on `paired`, and prints only `paired` (exit 0) or `expired` (exit 1). If the code expires (~160 s), it stops without requesting a second code; QR linking remains available as fallback. Bridge message and history-sync logs redact pairing codes so delivered codes never land in `whatsapp-bridge.log`.
 
 ```bash
 python3 scripts/pair-phone-link.py
+# Re-run the label recount against the latest prerelink backup after history sync settles:
+python3 scripts/pair-phone-link.py --recount
 ```
 
 ### Requesting full history

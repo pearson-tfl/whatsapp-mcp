@@ -7,11 +7,16 @@ Steps on "go":
   2. Stop the personal launchd bridge (default: com.whatsapp-bridge).
   3. Run the bridge in --pair-phone-once mode, passing John's phone number on
      stdin and receiving one pairing code on a dedicated pipe FD (>= 3).
-  4. Deliver that single code once to John's direct chat through the agent
-     bridge (default: http://localhost:8788/api/send, bearer token resolved
-     with wa_bridge_auth.py's scheme), including phone steps and expiry clock time.
+  4. While the bridge is still live, deliver that single code once to John's
+     direct chat through the agent bridge (default: http://localhost:8788/api/send,
+     bearer token via Agent-Harness-Reconfig wa_bridge_auth.py), including phone
+     steps and expiry clock time.
   5. Wait for the bridge to finish, restart com.whatsapp-bridge unconditionally,
-     and print only "paired" (exit 0) or "expired" (exit 1).
+     recount stored sender/is_from_me labels against the backup on "paired", and
+     print only "paired" (exit 0) or "expired" (exit 1).
+
+Run with `--recount [BACKUP_PATH]` afterwards to re-run the label recount once
+history sync has settled.
 """
 
 from __future__ import annotations
@@ -30,27 +35,20 @@ import subprocess
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 
 DEFAULT_LABEL = "com.whatsapp-bridge"
 DEFAULT_AGENT_URL = "http://localhost:8788"
 DEFAULT_ENV_FILE = pathlib.Path("Code/andrew-pain-workspace/ops/local.env")
+DEFAULT_AUTH_HELPER = pathlib.Path("Code/Agent-Harness-Reconfig/ops/signal-pm/whatsapp-poll/wa_bridge_auth.py")
 DEFAULT_BRIDGE_DIR = pathlib.Path("firstmate-homes/ahr/projects/whatsapp-mcp/whatsapp-bridge")
 PAIR_WINDOW_SECONDS = 160
 CODE_WAIT_TIMEOUT_SECONDS = 30.0
+BRIDGE_LIVENESS_WAIT_SECONDS = 0.05
 BRIDGE_WAIT_TIMEOUT_SECONDS = 240.0
 LAUNCHD_STOP_TIMEOUT_SECONDS = 10.0
-
-TOKEN_NAME = ".bridge-token"
-AUTH_PLISTS = (
-    "Library/LaunchAgents/com.whatsapp-bridge-claude.plist",
-    "Library/LaunchAgents/com.whatsapp-bridge.plist",
-)
-AUTH_FALLBACK_STORES = {
-    8788: pathlib.Path(".local/share/whatsapp-bridge-claude/store"),
-    47787: pathlib.Path("firstmate-homes/ahr/projects/whatsapp-mcp/whatsapp-bridge/store"),
-}
+LAUNCHCTL_NOT_FOUND_EXIT = 113
+LAUNCHCTL_BOOTOUT_ABSENT_EXIT = 3
 
 PHONE_STEPS = "WhatsApp > Linked devices > Link a device > Link with phone number instead"
 
@@ -80,73 +78,58 @@ def load_plist(path: pathlib.Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _plist_bridge_dir_and_port(path: pathlib.Path) -> tuple[str | None, int | None]:
-    data = load_plist(path)
-    if not data:
-        return None, None
-    env = data.get("EnvironmentVariables") or {}
-    try:
-        port = int(env.get("WHATSAPP_BRIDGE_PORT"))
-    except (TypeError, ValueError):
-        port = None
-    workdir = data.get("WorkingDirectory")
-    if not workdir:
-        program = data.get("Program")
-        if not program:
-            prog_args = data.get("ProgramArguments") or []
-            if prog_args:
-                program = prog_args[0]
-        if program:
-            workdir = str(pathlib.Path(program).parent)
-    return workdir, port
+def _plist_program(plist_data: dict) -> str | None:
+    program = plist_data.get("Program")
+    if program:
+        return str(program)
+    prog_args = plist_data.get("ProgramArguments") or []
+    if prog_args:
+        return str(prog_args[0])
+    return None
 
 
-def _url_port(url: str) -> int:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.port:
-        return parsed.port
-    return 443 if parsed.scheme == "https" else 80
+def resolve_auth_header(
+    url: str,
+    auth_helper: pathlib.Path,
+    *,
+    explicit_helper: bool,
+) -> tuple[str | None, str]:
+    """Resolve the agent bridge Authorization header via wa_bridge_auth.py.
 
+    Falls back to WHATSAPP_BRIDGE_TOKEN only when the default auth helper path
+    does not exist (standalone checkout without Agent-Harness-Reconfig).
+    """
+    if auth_helper.is_file():
+        try:
+            res = subprocess.run(
+                [sys.executable, str(auth_helper), "header", url],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RunnerError(f"auth helper failed to run: {type(exc).__name__}") from exc
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            raise RunnerError(f"auth helper failed: {detail or f'exit {res.returncode}'}")
+        line = res.stdout.strip()
+        if not line:
+            return None, ""
+        key, sep, value = line.partition(":")
+        header_val = value.strip()
+        if not sep or key.strip().lower() != "authorization" or not header_val:
+            raise RunnerError("auth helper returned an unexpected Authorization header")
+        token = header_val[len("Bearer ") :].strip() if header_val.startswith("Bearer ") else header_val
+        return header_val, token
 
-def _token_candidates(home: pathlib.Path, port: int) -> list[pathlib.Path]:
-    candidates: list[pathlib.Path] = []
-    for rel in AUTH_PLISTS:
-        workdir, named_port = _plist_bridge_dir_and_port(home / rel)
-        if named_port == port and workdir:
-            candidates.append(pathlib.Path(workdir) / "store" / TOKEN_NAME)
-    fallback = AUTH_FALLBACK_STORES.get(port)
-    if fallback is not None:
-        candidates.append(home / fallback / TOKEN_NAME)
-    return candidates
+    if explicit_helper:
+        raise RunnerError(f"auth helper not found: {auth_helper}")
 
-
-def resolve_bridge_token(url: str, home: pathlib.Path) -> str | None:
-    """Resolve the agent bridge bearer token using wa_bridge_auth.py's scheme."""
     env_token = (os.environ.get("WHATSAPP_BRIDGE_TOKEN") or "").strip()
     if env_token:
-        return env_token
-
-    token_path: pathlib.Path | None = None
-    store_override = (os.environ.get("WHATSAPP_BRIDGE_STORE_DIR") or "").strip()
-    if store_override:
-        candidate = pathlib.Path(store_override) / TOKEN_NAME
-        if candidate.is_file():
-            token_path = candidate
-    else:
-        for candidate in _token_candidates(home, _url_port(url)):
-            if candidate.is_file():
-                token_path = candidate
-                break
-
-    if token_path is None:
-        return None
-    try:
-        text = token_path.read_text(encoding="utf-8").strip()
-    except OSError as exc:
-        raise RunnerError(f"bridge token file {token_path} is unreadable ({type(exc).__name__})") from exc
-    if not text:
-        raise RunnerError(f"bridge token file {token_path} is empty")
-    return text
+        return f"Bearer {env_token}", env_token
+    return None, ""
 
 
 def read_john_jid(env_file: pathlib.Path) -> tuple[str, str]:
@@ -248,33 +231,108 @@ def backup_messages_db(messages_db: pathlib.Path, now_utc: datetime.datetime | N
     return backup_path
 
 
+def find_latest_backup(messages_db: pathlib.Path) -> pathlib.Path:
+    candidates = sorted(messages_db.parent.glob("messages.db.bak-*-prerelink"))
+    if not candidates:
+        raise RunnerError(f"no prerelink backup found beside {messages_db}")
+    return candidates[-1]
+
+
+def recount_labels_against_backup(messages_db: pathlib.Path, backup_path: pathlib.Path) -> dict[str, int]:
+    """Compare stored sender and is_from_me labels in messages_db against backup_path."""
+    if not messages_db.is_file():
+        raise RunnerError(f"messages database not found: {messages_db}")
+    if not backup_path.is_file():
+        raise RunnerError(f"backup database not found: {backup_path}")
+    try:
+        conn = sqlite3.connect(str(messages_db), timeout=30.0)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("ATTACH DATABASE ? AS bak", (str(backup_path),))
+            row = conn.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM bak.messages),
+                    (SELECT COUNT(*) FROM main.messages),
+                    (SELECT COUNT(*) FROM main.messages WHERE is_from_me = 1),
+                    (SELECT COUNT(*) FROM main.messages WHERE is_from_me = 0),
+                    (SELECT COUNT(*) FROM bak.messages b
+                        LEFT JOIN main.messages l
+                          ON l.id = b.id AND l.chat_jid = b.chat_jid
+                        WHERE l.id IS NULL),
+                    (SELECT COUNT(*) FROM bak.messages b
+                        JOIN main.messages l
+                          ON l.id = b.id AND l.chat_jid = b.chat_jid
+                        WHERE b.sender IS NOT l.sender),
+                    (SELECT COUNT(*) FROM bak.messages b
+                        JOIN main.messages l
+                          ON l.id = b.id AND l.chat_jid = b.chat_jid
+                        WHERE b.is_from_me IS NOT l.is_from_me)
+                """
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise RunnerError(f"label recount failed: {exc}") from exc
+
+    assert row is not None
+    return {
+        "backup_rows": int(row[0]),
+        "live_rows": int(row[1]),
+        "from_me": int(row[2]),
+        "from_other": int(row[3]),
+        "missing_from_live": int(row[4]),
+        "changed_sender": int(row[5]),
+        "changed_is_from_me": int(row[6]),
+    }
+
+
 def _launchd_target(label: str) -> str:
     return f"gui/{os.getuid()}/{label}"
 
 
-def _launchd_loaded(target: str) -> bool:
-    res = subprocess.run(
-        ["launchctl", "print", target],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    return res.returncode == 0
+def _probe_launchd_service(target: str) -> bool:
+    """Return True if loaded, False only if launchctl reports service absent (113)."""
+    try:
+        res = subprocess.run(
+            ["launchctl", "print", target],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise RunnerError(f"failed to run launchctl print {target}: {exc}") from exc
+    if res.returncode == 0:
+        return True
+    if res.returncode == LAUNCHCTL_NOT_FOUND_EXIT:
+        return False
+    detail = (res.stderr or res.stdout).strip()
+    raise RunnerError(f"launchctl print {target} failed (exit {res.returncode})" + (f": {detail}" if detail else ""))
 
 
-def stop_launchd_service(label: str) -> None:
+def stop_launchd_service(label: str, on_stop_attempt=None) -> None:
     target = _launchd_target(label)
-    if not _launchd_loaded(target):
+    if not _probe_launchd_service(target):
         return
-    subprocess.run(
-        ["launchctl", "bootout", target],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
+    if on_stop_attempt is not None:
+        on_stop_attempt()
+    try:
+        res = subprocess.run(
+            ["launchctl", "bootout", target],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise RunnerError(f"failed to run launchctl bootout {target}: {exc}") from exc
+    if res.returncode not in (0, LAUNCHCTL_BOOTOUT_ABSENT_EXIT):
+        detail = (res.stderr or res.stdout).strip()
+        raise RunnerError(
+            f"launchctl bootout {target} failed (exit {res.returncode})" + (f": {detail}" if detail else "")
+        )
     deadline = time.monotonic() + LAUNCHD_STOP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
-        if not _launchd_loaded(target):
+        if not _probe_launchd_service(target):
             return
         time.sleep(0.1)
     raise RunnerError(f"timed out waiting for {label} to stop")
@@ -283,14 +341,14 @@ def stop_launchd_service(label: str) -> None:
 def restart_launchd_service(label: str, plist_path: pathlib.Path) -> None:
     domain = f"gui/{os.getuid()}"
     target = f"{domain}/{label}"
-    if not _launchd_loaded(target):
+    if not _probe_launchd_service(target):
         boot = subprocess.run(
             ["launchctl", "bootstrap", domain, str(plist_path)],
             capture_output=True,
             text=True,
             check=False,
         )
-        if boot.returncode != 0 and not _launchd_loaded(target):
+        if boot.returncode != 0 and not _probe_launchd_service(target):
             detail = (boot.stderr or boot.stdout).strip()
             raise RunnerError(f"failed to bootstrap {label}: {detail or f'exit {boot.returncode}'}")
     kick = subprocess.run(
@@ -343,10 +401,10 @@ def format_code_message(code: str, now_local: datetime.datetime | None = None) -
     )
 
 
-def send_code_via_agent_bridge(agent_url: str, token: str | None, recipient_jid: str, message: str) -> None:
+def send_code_via_agent_bridge(agent_url: str, auth_header: str | None, recipient_jid: str, message: str) -> None:
     headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    if auth_header:
+        headers["Authorization"] = auth_header
     payload = json.dumps({"recipient": recipient_jid, "message": message}).encode("utf-8")
     req = urllib.request.Request(
         agent_url.rstrip("/") + "/api/send",
@@ -399,6 +457,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Path to local.env containing JOHN_JID (default: ~/Code/andrew-pain-workspace/ops/local.env)",
     )
     parser.add_argument(
+        "--auth-helper",
+        help="Path to wa_bridge_auth.py (default: ~/Code/Agent-Harness-Reconfig/ops/signal-pm/whatsapp-poll/wa_bridge_auth.py)",
+    )
+    parser.add_argument(
         "--launchd-label",
         default=DEFAULT_LABEL,
         help=f"Personal bridge launchd label (default: {DEFAULT_LABEL})",
@@ -421,28 +483,31 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--agent-bridge-url",
-        default=os.environ.get("SIGNAL_WA_BRIDGE_URL", DEFAULT_AGENT_URL),
+        default=DEFAULT_AGENT_URL,
         help=f"Agent bridge base URL for delivering the code (default: {DEFAULT_AGENT_URL})",
+    )
+    parser.add_argument(
+        "--recount",
+        nargs="?",
+        const="latest",
+        metavar="BACKUP_PATH",
+        help="Recount stored sender and is_from_me labels against BACKUP_PATH (or latest prerelink backup) and exit",
     )
     return parser.parse_args(argv)
 
 
 def resolve_paths(
     args: argparse.Namespace, home: pathlib.Path
-) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path, dict]:
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path, dict]:
     env_file = pathlib.Path(args.env_file).expanduser() if args.env_file else home / DEFAULT_ENV_FILE
+    auth_helper = pathlib.Path(args.auth_helper).expanduser() if args.auth_helper else home / DEFAULT_AUTH_HELPER
     plist_path = (
         pathlib.Path(args.launchd_plist).expanduser()
         if args.launchd_plist
         else home / "Library" / "LaunchAgents" / f"{args.launchd_label}.plist"
     )
     plist_data = load_plist(plist_path)
-
-    plist_program = plist_data.get("Program")
-    if not plist_program:
-        prog_args = plist_data.get("ProgramArguments") or []
-        if prog_args:
-            plist_program = prog_args[0]
+    plist_program = _plist_program(plist_data)
 
     if args.bridge_dir:
         bridge_dir = pathlib.Path(args.bridge_dir).expanduser()
@@ -463,7 +528,7 @@ def resolve_paths(
     messages_db = (
         pathlib.Path(args.messages_db).expanduser() if args.messages_db else bridge_dir / "store" / "messages.db"
     )
-    return env_file, plist_path, bridge_dir, bridge_bin, messages_db, plist_data
+    return env_file, auth_helper, plist_path, bridge_dir, bridge_bin, messages_db, plist_data
 
 
 def run(argv: list[str]) -> int:
@@ -471,10 +536,6 @@ def run(argv: list[str]) -> int:
     home = pathlib.Path.home()
 
     secrets: list[str] = []
-    recipient_jid = ""
-    phone_digits = ""
-    token: str | None = None
-    code = ""
 
     def fail(msg: str) -> int:
         safe = sanitize_text(msg, tuple(secrets))
@@ -484,6 +545,7 @@ def run(argv: list[str]) -> int:
     try:
         (
             env_file,
+            auth_helper,
             plist_path,
             bridge_dir,
             bridge_bin,
@@ -491,12 +553,36 @@ def run(argv: list[str]) -> int:
             plist_data,
         ) = resolve_paths(args, home)
 
+        if args.recount is not None:
+            backup_path = (
+                find_latest_backup(messages_db) if args.recount == "latest" else pathlib.Path(args.recount).expanduser()
+            )
+            counts = recount_labels_against_backup(messages_db, backup_path)
+            sys.stdout.write(
+                f"backup={backup_path.name} "
+                f"backup_rows={counts['backup_rows']} "
+                f"live_rows={counts['live_rows']} "
+                f"from_me={counts['from_me']} "
+                f"from_other={counts['from_other']} "
+                f"changed_sender={counts['changed_sender']} "
+                f"changed_is_from_me={counts['changed_is_from_me']} "
+                f"missing_from_live={counts['missing_from_live']}\n"
+            )
+            drifted = (
+                counts["changed_sender"] > 0 or counts["changed_is_from_me"] > 0 or counts["missing_from_live"] > 0
+            )
+            return 1 if drifted else 0
+
         recipient_jid, phone_digits = read_john_jid(env_file)
         secrets.extend([recipient_jid, phone_digits])
 
-        token = resolve_bridge_token(args.agent_bridge_url, home)
-        if token:
-            secrets.append(token)
+        auth_header, token_secret = resolve_auth_header(
+            args.agent_bridge_url,
+            auth_helper,
+            explicit_helper=args.auth_helper is not None,
+        )
+        if token_secret:
+            secrets.append(token_secret)
 
         if not plist_path.is_file():
             raise RunnerError(f"launchd plist not found: {plist_path}")
@@ -507,9 +593,7 @@ def run(argv: list[str]) -> int:
         if not messages_db.is_file():
             raise RunnerError(f"messages database not found: {messages_db}")
 
-        backup_messages_db(messages_db)
-
-        stop_launchd_service(args.launchd_label)
+        backup_path = backup_messages_db(messages_db)
 
         proc: subprocess.Popen[str] | None = None
         r_fd: int | None = None
@@ -518,6 +602,11 @@ def run(argv: list[str]) -> int:
         rc = 2
         run_error: BaseException | None = None
         restart_error: BaseException | None = None
+        needs_restart = False
+
+        def mark_stop_attempted() -> None:
+            nonlocal needs_restart
+            needs_restart = True
 
         prev_sigterm = signal.getsignal(signal.SIGTERM)
 
@@ -526,6 +615,9 @@ def run(argv: list[str]) -> int:
 
         signal.signal(signal.SIGTERM, on_sigterm)
         try:
+            stop_launchd_service(args.launchd_label, on_stop_attempt=mark_stop_attempted)
+            needs_restart = True
+
             r_fd, w_fd = os.pipe()
             if w_fd < 3:
                 raise RunnerError("failed to allocate pipe file descriptor >= 3")
@@ -584,8 +676,15 @@ def run(argv: list[str]) -> int:
             os.close(r_fd)
             r_fd = None
 
-            message = format_code_message(code)
-            send_code_via_agent_bridge(args.agent_bridge_url, token, recipient_jid, message)
+            # Confirm the bridge is still alive waiting on the login socket
+            # before delivering the code; never send a code that already expired.
+            try:
+                proc.wait(timeout=BRIDGE_LIVENESS_WAIT_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+            if proc.poll() is None:
+                message = format_code_message(code)
+                send_code_via_agent_bridge(args.agent_bridge_url, auth_header, recipient_jid, message)
 
             try:
                 stdout_text, stderr_text = proc.communicate(timeout=BRIDGE_WAIT_TIMEOUT_SECONDS)
@@ -618,10 +717,11 @@ def run(argv: list[str]) -> int:
                     pass
             if proc is not None and proc.poll() is None:
                 terminate_process(proc)
-            try:
-                restart_launchd_service(args.launchd_label, plist_path)
-            except BaseException as exc:
-                restart_error = exc
+            if needs_restart:
+                try:
+                    restart_launchd_service(args.launchd_label, plist_path)
+                except BaseException as exc:
+                    restart_error = exc
             signal.signal(signal.SIGTERM, prev_sigterm)
 
         if restart_error is not None:
@@ -632,6 +732,16 @@ def run(argv: list[str]) -> int:
             if isinstance(run_error, KeyboardInterrupt):
                 return fail("interrupted")
             return fail(str(run_error))
+
+        if outcome == "paired":
+            counts = recount_labels_against_backup(messages_db, backup_path)
+            if counts["changed_sender"] > 0 or counts["changed_is_from_me"] > 0 or counts["missing_from_live"] > 0:
+                return fail(
+                    f"label recount against {backup_path.name} failed: "
+                    f"changed_sender={counts['changed_sender']} "
+                    f"changed_is_from_me={counts['changed_is_from_me']} "
+                    f"missing_from_live={counts['missing_from_live']}"
+                )
 
         assert outcome in ("paired", "expired")
         sys.stdout.write(outcome + "\n")
